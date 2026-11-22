@@ -11,11 +11,12 @@ dedicated tool for each format. Sizes are totals over a small corpus.
 | Lossless photo archive | PIED 12.23 MB | WebP 14.94 MB | | JPEG XL e7 12.37 MB |
 | HEIC decode | 0.53 s | can't | 1.74 s | heif-dec 0.66 s |
 | AVIF decode | 33 ms | 31 ms | 98 ms | |
-| Node batch, PNG to JPEG | 1,327 files/s | 681 files/s | | |
+| Node batch, PNG to JPEG q80 | 707 files/s | 681 files/s (libjpeg-turbo), 190 files/s (mozjpeg) | | |
 | Node batch, PNG optimize | 17 files/s | 8 files/s, 18% bigger output | | |
 
-At equal file size, pied's lossy JPEG is about 1.2 dB sharper than
-libjpeg-turbo but 0.3 to 0.6 dB behind mozjpeg. Its lossy WebP is within
-0.1 dB of libwebp. For PNG, effort 9 ties oxipng; the default effort is 2%
-bigger than oxipng and 2.7x faster.
+At equal file size, pied's lossy JPEG (progressive with trellis quantization)
+is 0.25 dB sharper than mozjpeg on average and 1.4 to 2 dB sharper than
+libjpeg-turbo at typical web sizes, while encoding 3x faster than mozjpeg. Its
+lossy WebP is within 0.1 dB of libwebp. For PNG, effort 9 ties oxipng; the
+default effort is 2% bigger than oxipng and 2.7x faster.
 
