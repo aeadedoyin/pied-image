@@ -213,3 +213,43 @@ void pd_image_analyze(const pd_image *img, pd_image_info *info) {
   }
   free(cs);
 }
+
+double pd_log2(double x) {
+  if (!(x > 0)) return x == 0 ? -1e308 : 0;
+  uint64_t b;
+  memcpy(&b, &x, 8);
+  int e = (int)((b >> 52) & 0x7ff);
+  if (!e) {
+    x *= 4503599627370496.0;
+    memcpy(&b, &x, 8);
+    e = (int)((b >> 52) & 0x7ff) - 52;
+  }
+  e -= 1023;
+  b = (b & 0x000fffffffffffffull) | 0x3ff0000000000000ull;
+  double m;
+  memcpy(&m, &b, 8);
+  if (m > 1.4142135623730951) {
+    m *= 0.5;
+    e++;
+  }
+  double t = (m - 1) / (m + 1), t2 = t * t, p = 1.0 / 21;
+  for (int k = 19; k >= 1; k -= 2) p = p * t2 + 1.0 / k;
+  return e + 2 * t * p * 1.4426950408889634;
+}
+
+double pd_exp2(double x) {
+  if (x > 1023) x = 1023;
+  if (x < -1022) return 0;
+  double i = (double)(int64_t)(x < 0 ? x - 0.5 : x + 0.5);
+  double f = (x - i) * 0.6931471805599453, p = 1;
+  for (int k = 16; k >= 1; k--) p = 1 + p * f / k;
+  uint64_t b = (uint64_t)((int64_t)i + 1023) << 52;
+  double s;
+  memcpy(&s, &b, 8);
+  return p * s;
+}
+
+double pd_pow(double x, double y) {
+  if (x <= 0) return x == 0 ? 0 : 1;
+  return pd_exp2(y * pd_log2(x));
+}

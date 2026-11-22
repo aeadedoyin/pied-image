@@ -1,6 +1,6 @@
 CC ?= cc
 OPT ?= -O2
-CFLAGS += $(OPT) -std=gnu11 -Wall -Wextra -fPIC -pthread -Isrc
+CFLAGS += $(OPT) -std=gnu11 -Wall -Wextra -fPIC -pthread -ffp-contract=off -Isrc
 LDLIBS += -lm -pthread
 
 ifeq ($(NATIVE),1)

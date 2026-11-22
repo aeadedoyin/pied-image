@@ -2012,7 +2012,7 @@ static void init_tabs(void) {
   g_log2[0] = 0;
   g_xlog[0] = 0;
   for (int i = 1; i < LOGN; i++) {
-    double l = log2((double)i);
+    double l = pd_log2((double)i);
     g_log2[i] = (float)l;
     g_xlog[i] = (float)(i * l);
   }
@@ -2031,10 +2031,10 @@ static void init_tabs(void) {
 }
 
 PD_INLINE float flog2(uint32_t v) {
-  return v < LOGN ? g_log2[v] : (float)log2((double)v);
+  return v < LOGN ? g_log2[v] : (float)pd_log2((double)v);
 }
 PD_INLINE float fxlog(uint32_t v) {
-  return v < LOGN ? g_xlog[v] : (float)(v * log2((double)v));
+  return v < LOGN ? g_xlog[v] : (float)(v * pd_log2((double)v));
 }
 
 static uint32_t plane_dist(uint32_t code, uint32_t xs) {
@@ -2816,7 +2816,7 @@ static void seg_costs(const uint32_t *c, int n, float *out) {
 }
 
 /* Costs from real Huffman code lengths: Huffman spends at least one bit per
- * symbol, which -log2(p) badly underestimates for skewed residuals. */
+ * symbol, which -pd_log2(p) badly underestimates for skewed residuals. */
 static void seg_costs_huff(const uint32_t *c, int n, float *out) {
   uint8_t len[GMAX];
   uint32_t tot = 0;
@@ -4596,8 +4596,8 @@ static void bm_paths(int i, int depth, uint8_t *nodes, uint8_t *bits) {
 static void init_vp8_tabs(void) {
   for (int p = 0; p < 256; p++) {
     double q = p ? p / 256.0 : 0.5 / 256;
-    g_bitc[p][0] = (float)-log2(q);
-    g_bitc[p][1] = (float)-log2(1.0 - (p ? p / 256.0 : 0.5 / 256));
+    g_bitc[p][0] = (float)-pd_log2(q);
+    g_bitc[p][1] = (float)-pd_log2(1.0 - (p ? p / 256.0 : 0.5 / 256));
   }
   uint8_t nodes[9], bits[9];
   bm_paths(0, 0, nodes, bits);
@@ -5460,7 +5460,7 @@ static void venc_segments(venc *E, int quality) {
   float *act = (float *)malloc(sizeof(float) * (size_t)n);
   double Qf = quality / 100.0;
   double lin = Qf < 0.75 ? Qf * (2.0 / 3.0) : 2.0 * Qf - 1.0;
-  double cbase = pow(lin, 1.0 / 3.0);
+  double cbase = pd_pow(lin, 1.0 / 3.0);
   int nseg = E->nseg;
   if (!act) nseg = 1;
   float ctr[4] = {0, 0, 0, 0};
@@ -5476,7 +5476,7 @@ static void venc_segments(venc *E, int quality) {
           if (x < 15) s += abs(c - p[y * E->ys + x + 1]);
           if (y < 15) s += abs(c - p[(y + 1) * E->ys + x]);
         }
-      act[i] = (float)log2(1.0 + s / 480.0);
+      act[i] = (float)pd_log2(1.0 + s / 480.0);
       if (act[i] < mn) mn = act[i];
       if (act[i] > mx) mx = act[i];
     }
@@ -5513,7 +5513,7 @@ static void venc_segments(venc *E, int quality) {
     if (nseg > 1 && hi > lo)
       alpha = 127.0 * (1.0 - 2.0 * (ctr[k] - lo) / (hi - lo));
     double expn = 1.0 - 0.9 * 0.5 / 128.0 * alpha;
-    double c = pow(cbase, expn);
+    double c = pd_pow(cbase, expn);
     venc_setq(&E->q[k], (int)(127.0 * (1.0 - c)), -2);
   }
   free(act);

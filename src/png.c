@@ -600,7 +600,7 @@ static double row_entropy(const uint8_t *p, size_t n) {
   for (size_t i = 0; i < n; i++) h[p[i]]++;
   double e = 0;
   for (int i = 0; i < 256; i++)
-    if (h[i]) e -= h[i] * log2((double)h[i] / n);
+    if (h[i]) e -= h[i] * pd_log2((double)h[i] / n);
   return e;
 }
 
@@ -639,12 +639,12 @@ static int apply_filter(const uint8_t *rows, size_t rb, uint32_t y0,
         } else if (strat == F_ENTROPY) {
           c = row_entropy(t, rb);
         } else {
-          double lt = log2(acc_total + 256);
+          double lt = pd_log2(acc_total + 256);
           c = 0;
           uint32_t h[256] = {0};
           for (size_t i = 0; i < rb; i++) h[t[i]]++;
           for (int b = 0; b < 256; b++)
-            if (h[b]) c += h[b] * (lt - log2(acc[b] + 1));
+            if (h[b]) c += h[b] * (lt - pd_log2(acc[b] + 1));
         }
         if (c < best) {
           best = c;

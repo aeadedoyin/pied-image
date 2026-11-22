@@ -983,9 +983,9 @@ static uint32_t stripe_rows_for(uint32_t w, uint32_t h, int effort) {
 
 static double ent(const uint32_t *h, uint32_t n) {
   if (!n) return 0;
-  double e = (double)n * log2((double)n);
+  double e = (double)n * pd_log2((double)n);
   for (int t = 0; t < NTOK; t++)
-    if (h[t]) e -= (double)h[t] * log2((double)h[t]);
+    if (h[t]) e -= (double)h[t] * pd_log2((double)h[t]);
   return e;
 }
 

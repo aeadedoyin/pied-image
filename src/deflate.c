@@ -712,12 +712,12 @@ static double est_bits(const uint32_t *lit, const uint32_t *dist) {
   for (int i = 0; i < 30; i++) td += dist[i];
   for (int i = 0; i < 286; i++)
     if (lit[i]) {
-      bits -= lit[i] * log2((double)lit[i] / tl);
+      bits -= lit[i] * pd_log2((double)lit[i] / tl);
       used++;
     }
   for (int i = 0; i < 30; i++)
     if (dist[i]) {
-      bits -= dist[i] * log2((double)dist[i] / td);
+      bits -= dist[i] * pd_log2((double)dist[i] / td);
       used++;
     }
   return bits + used * 4.0 + 60;
@@ -1045,17 +1045,17 @@ static void costs_from(costmodel *c, const histo *h) {
   for (int i = 0; i < 30; i++) td += h->dist[i];
   tl += 1;
   if (td < 1) td = 1;
-  double ltl = log2(tl), ltd = log2(td);
+  double ltl = pd_log2(tl), ltd = pd_log2(td);
   float sym[286];
   for (int i = 0; i < 286; i++)
-    sym[i] = (float)(h->lit[i] ? ltl - log2((double)h->lit[i]) : ltl + 1);
+    sym[i] = (float)(h->lit[i] ? ltl - pd_log2((double)h->lit[i]) : ltl + 1);
   for (int i = 0; i < 256; i++) c->lit[i] = sym[i];
   for (int l = MINM; l <= MAXM; l++) {
     int s = len_sym_tab[l];
     c->len[l] = sym[257 + s] + len_xbits[s];
   }
   for (int i = 0; i < 30; i++)
-    c->dist[i] = (float)(h->dist[i] ? ltd - log2((double)h->dist[i]) : ltd + 1) +
+    c->dist[i] = (float)(h->dist[i] ? ltd - pd_log2((double)h->dist[i]) : ltd + 1) +
                  dist_xbits[i];
 }
 

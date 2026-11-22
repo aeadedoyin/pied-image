@@ -94,6 +94,10 @@ void pd_image_analyze(const pd_image *img, pd_image_info *info);
 typedef void (*pd_task_fn)(void *ctx, int index);
 void pd_parallel_for(int count, int threads, pd_task_fn fn, void *ctx);
 
+/* libm differs across platforms; these use plain arithmetic only */
+double pd_log2(double x);
+double pd_exp2(double x);
+double pd_pow(double x, double y);
 uint32_t pd_crc32(uint32_t crc, const uint8_t *p, size_t n);
 uint32_t pd_adler32(uint32_t adler, const uint8_t *p, size_t n);
 /* zlib != 0 expects/writes the 2-byte header and adler32 trailer. */
