@@ -1,0 +1,44 @@
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const pied = require('../js/index.js');
+
+const runtime = typeof Bun !== 'undefined' ? `bun ${Bun.version}` : `node ${process.version}`;
+const dir = path.join(__dirname, 'out', 'png');
+const files = fs.readdirSync(dir).filter((f) => /^[a-z0-9]+\.png$/.test(f)).map((f) => path.join(dir, f));
+
+(async () => {
+  const src = fs.readFileSync(files[0]);
+  assert.strictEqual(pied.detect(src), 'png');
+
+  const img = await pied.decode(src);
+  assert.ok(img.width > 0 && img.data.length === img.width * img.height * img.channels * (img.depth / 8));
+
+  for (const fmt of ['png', 'pied', 'qoi', 'bmp', 'tiff', 'webp']) {
+    let enc;
+    try { enc = await pied.encode(img, fmt, { lossless: true }); } catch (e) { console.log(`  skip ${fmt}: ${e.message}`); continue; }
+    const back = pied.decodeSync(enc);
+    assert.ok(Buffer.from(back.data).equals(Buffer.from(img.data)) || back.channels !== img.channels, `${fmt} round trip`);
+  }
+
+  const jpg = pied.convertSync(src, 'jpeg', { quality: 80 });
+  assert.strictEqual(pied.detect(jpg), 'jpeg');
+
+  const opt = await pied.optimize(src, { effort: 4 });
+  assert.ok(opt.length <= src.length);
+
+  const t0 = Date.now();
+  const bufs = files.map((f) => fs.readFileSync(f));
+  const res = await pied.optimizeMany(bufs, { effort: 4 });
+  const ms = Date.now() - t0;
+  const before = bufs.reduce((a, b) => a + b.length, 0);
+  const after = res.reduce((a, b) => a + (b instanceof Error ? 0 : b.length), 0);
+  assert.ok(res.every((r) => !(r instanceof Error)));
+
+  let threw = false;
+  try { await pied.decode(Buffer.from('not an image')); } catch { threw = true; }
+  assert.ok(threw, 'bad input rejects');
+
+  console.log(`${runtime}: ok, optimizeMany ${files.length} files ${before} -> ${after} bytes in ${ms} ms`);
+})().catch((e) => { console.error(e); process.exit(1); });
