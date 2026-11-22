@@ -2089,8 +2089,90 @@ typedef struct {
   jframe *f;
   int gray;
   float qmul[4][64];
+  int trellis;
+  uint8_t rate[2][256]; /* AC symbol code lengths from the first pass */
+  float lambda[4];
   atomic_int err;
 } jencctx;
+
+/* trellis: accept small errors where they save more bits than PSNR */
+static void trellis_block(const float *d, const float *qm, const uint16_t *q,
+                          const uint8_t *rate, float lambda, int16_t *dst) {
+  float x[64], w[64], zc[64], best[64];
+  int prev[64], val[64];
+  zc[0] = 0;
+  for (int i = 1; i < 64; i++) {
+    int k = zz[i];
+    x[i] = d[k] * qm[k];
+    w[i] = (float)q[k] * (float)q[k];
+    zc[i] = zc[i - 1] + w[i] * x[i] * x[i];
+  }
+  best[0] = 0;
+  float rzrl = rate[0xF0], reob = rate[0x00];
+  for (int i = 1; i < 64; i++) {
+    best[i] = -1;
+    float a = x[i] < 0 ? -x[i] : x[i];
+    int v0 = (int)(a + 0.5f);
+    for (int v = v0; v >= 1 && v >= v0 - 1; v--) {
+      int sz = j_nbits((unsigned)v);
+      float dist = w[i] * (a - (float)v) * (a - (float)v);
+      for (int j = i - 1; j >= 0; j--) {
+        if (best[j] < 0) continue;
+        int run = i - j - 1;
+        float r = (float)(run >> 4) * rzrl + rate[(run & 15) << 4 | sz] + sz;
+        float c = best[j] + (zc[i - 1] - zc[j]) + dist + lambda * r;
+        if (best[i] < 0 || c < best[i]) {
+          best[i] = c;
+          prev[i] = j;
+          val[i] = x[i] < 0 ? -v : v;
+        }
+      }
+    }
+  }
+  int last = 0;
+  float bc = zc[63] + lambda * reob;
+  for (int i = 1; i < 64; i++) {
+    if (best[i] < 0) continue;
+    float c = best[i] + (zc[63] - zc[i]) + (i < 63 ? lambda * reob : 0);
+    if (c < bc) {
+      bc = c;
+      last = i;
+    }
+  }
+  for (int i = 1; i < 64; i++) dst[zz[i]] = 0;
+  for (int i = last; i > 0; i = prev[i]) dst[zz[i]] = (int16_t)val[i];
+}
+
+static void ac_rates(const jframe *f, jencctx *E) {
+  uint64_t h[2][256];
+  memset(h, 0, sizeof(h));
+  for (int ci = 0; ci < f->nc; ci++) {
+    const jcomp *c = &f->c[ci];
+    uint64_t *hc = h[ci ? 1 : 0];
+    size_t nb = (size_t)c->bw * c->bh;
+    for (size_t b = 0; b < nb; b++) {
+      const int16_t *blk = c->coef + b * 64;
+      int run = 0;
+      for (int i = 1; i < 64; i++) {
+        int v = blk[zz[i]];
+        if (!v) {
+          run++;
+          continue;
+        }
+        for (; run > 15; run -= 16) hc[0xF0]++;
+        hc[run << 4 | j_nbits((unsigned)(v < 0 ? -v : v))]++;
+        run = 0;
+      }
+      if (run) hc[0x00]++;
+    }
+  }
+  for (int t = 0; t < 2; t++) {
+    jtab tab;
+    memset(&tab, 0, sizeof(tab));
+    huff_opt(h[t], &tab);
+    for (int s = 0; s < 256; s++) E->rate[t][s] = tab.len[s] ? tab.len[s] : 20;
+  }
+}
 
 static void enc_row_task(void *ctx, int r) {
   jencctx *E = (jencctx *)ctx;
@@ -2153,8 +2235,13 @@ static void enc_row_task(void *ctx, int r) {
         }
         for (int i = 0; i < 8; i++) fdct_1d(d + i * 8, 1);
         for (int i = 0; i < 8; i++) fdct_1d(d + i, 8);
-        for (int k = 0; k < 64; k++)
-          dst[k] = (int16_t)((int)(d[k] * qm[k] + 16384.5f) - 16384);
+        if (E->trellis) {
+          trellis_block(d, qm, c->q, E->rate[ci ? 1 : 0], E->lambda[ci], dst);
+          dst[0] = (int16_t)((int)(d[0] * qm[0] + 16384.5f) - 16384);
+        } else {
+          for (int k = 0; k < 64; k++)
+            dst[k] = (int16_t)((int)(d[k] * qm[k] + 16384.5f) - 16384);
+        }
       }
     }
   }
@@ -2254,6 +2341,20 @@ int pd_jpeg_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
   atomic_init(&E->err, 0);
   pd_parallel_for(f->mcuy, o->threads, enc_row_task, E);
   if ((err = atomic_load(&E->err))) goto done;
+  if (o->effort >= 4) {
+    ac_rates(f, E);
+    /* scale tuned for PSNR at equal size on a photo corpus */
+    const float lc = 0.007f;
+    for (int c = 0; c < f->nc; c++) {
+      float m = 0;
+      for (int k = 1; k < 64; k++) m += f->c[c].q[k];
+      m /= 63;
+      E->lambda[c] = lc * m * m;
+    }
+    E->trellis = 1;
+    pd_parallel_for(f->mcuy, o->threads, enc_row_task, E);
+    if ((err = atomic_load(&E->err))) goto done;
+  }
   if (!o->strip) {
     static const uint8_t jfif[18] = {0xFF, 0xE0, 0, 16, 'J', 'F', 'I', 'F', 0,
                                      1,    1,    0, 0,  1,   0,   1,   0,   0};
