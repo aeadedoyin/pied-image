@@ -4593,6 +4593,8 @@ static void bm_paths(int i, int depth, uint8_t *nodes, uint8_t *bits) {
   }
 }
 
+static void init_level_tabs(void);
+
 static void init_vp8_tabs(void) {
   for (int p = 0; p < 256; p++) {
     double q = p ? p / 256.0 : 0.5 / 256;
@@ -4601,6 +4603,7 @@ static void init_vp8_tabs(void) {
   }
   uint8_t nodes[9], bits[9];
   bm_paths(0, 0, nodes, bits);
+  init_level_tabs();
 }
 static pthread_once_t g_vonce = PTHREAD_ONCE_INIT;
 
@@ -4741,6 +4744,10 @@ static int quant_blk(const int16_t *in, int first, const vqm *Q, int t,
 }
 
 /* ---- token cost / statistics / writing share one walker ---- */
+/* per type/band/ctx: eob, not-eob, zero, then level classes (see g_lidx) */
+#define CT_N 13
+typedef float vctab[4][8][3][CT_N];
+
 typedef struct {
   int op; /* 0 cost, 1 statistics, 2 write */
   float cost;
@@ -4748,7 +4755,84 @@ typedef struct {
   uint32_t (*st)[2];
   const uint8_t *pbase;
   const uint8_t (*prob)[8][3][11];
+  const vctab *ct;
 } tsink;
+
+#define LMAX 2048
+static uint8_t g_lidx[LMAX + 1];
+static float g_lfix[LMAX + 1];
+
+static void init_level_tabs(void) {
+  for (int v = 1; v <= LMAX; v++) {
+    float fx = 0;
+    int idx;
+    if (v <= 4) {
+      idx = v - 1;
+    } else if (v <= 6) {
+      idx = 4;
+      fx = g_bitc[159][v == 6];
+    } else if (v <= 10) {
+      idx = 5;
+      fx = g_bitc[165][(v - 7) >> 1] + g_bitc[145][(v - 7) & 1];
+    } else {
+      int cat = v < 19 ? 0 : v < 35 ? 1 : v < 67 ? 2 : 3;
+      idx = 6 + cat;
+      int ex = v - (3 + (8 << cat)), L = 0;
+      const uint8_t *tb = kCat3456[cat];
+      while (tb[L]) L++;
+      for (int i = 0; i < L; i++) fx += g_bitc[tb[i]][(ex >> (L - 1 - i)) & 1];
+    }
+    g_lidx[v] = (uint8_t)idx;
+    g_lfix[v] = fx;
+  }
+}
+
+static void venc_costs(const uint8_t (*prob)[8][3][11], vctab *ct) {
+  for (int t = 0; t < 4; t++)
+    for (int b = 0; b < 8; b++)
+      for (int c = 0; c < 3; c++) {
+        const uint8_t *p = prob[t][b][c];
+        float *o = (*ct)[t][b][c];
+#define B(k, bit) g_bitc[p[k]][bit]
+        float big = B(1, 1) + B(2, 1);
+        o[0] = B(0, 0);
+        o[1] = B(0, 1);
+        o[2] = B(1, 0);
+        o[3] = B(1, 1) + B(2, 0);
+        o[4] = big + B(3, 0) + B(4, 0);
+        o[5] = big + B(3, 0) + B(4, 1) + B(5, 0);
+        o[6] = big + B(3, 0) + B(4, 1) + B(5, 1);
+        o[7] = big + B(3, 1) + B(6, 0) + B(7, 0);
+        o[8] = big + B(3, 1) + B(6, 0) + B(7, 1);
+        for (int cat = 0; cat < 4; cat++)
+          o[9 + cat] = big + B(3, 1) + B(6, 1) + B(8, cat >> 1) +
+                       B(9 + (cat >> 1), cat & 1);
+#undef B
+      }
+}
+
+static float tok_cost(const float (*ct)[3][CT_N], int ctx, const int16_t *lev,
+                      int first, int last) {
+  int n = first;
+  const float *t = ct[kBands[n]][ctx];
+  if (last < n) return t[0];
+  float cost = 0;
+  for (;;) {
+    cost += t[1];
+    while (lev[n] == 0) {
+      cost += t[2];
+      n++;
+      t = ct[kBands[n]][0];
+    }
+    int v = lev[n] < 0 ? -lev[n] : lev[n];
+    int vi = v > LMAX ? LMAX : v;
+    cost += t[3 + g_lidx[vi]] + g_lfix[vi] + g_bitc[128][lev[n] < 0];
+    n++;
+    if (n == 16) return cost;
+    t = ct[kBands[n]][v == 1 ? 1 : 2];
+    if (n > last) return cost + t[0];
+  }
+}
 
 PD_INLINE void tput(tsink *s, const uint8_t *p, int k, int bit) {
   if (s->op == 0)
@@ -4769,6 +4853,10 @@ PD_INLINE void tfix(tsink *s, int pr, int bit) {
 /* Mirror image of vp8_coeffs(). */
 static void tok_block(tsink *s, int type, int ctx, const int16_t *lev,
                       int first, int last) {
+  if (s->op == 0 && s->ct) {
+    s->cost += tok_cost((*s->ct)[type], ctx, lev, first, last);
+    return;
+  }
   const uint8_t(*prob)[3][11] = s->prob[type];
   int n = first;
   const uint8_t *p = prob[kBands[n]][ctx];
@@ -4908,9 +4996,11 @@ typedef struct {
   vqm q[4];
   vmb *mb;
   uint8_t prob[4][8][3][11];
+  vctab ct;
   uint8_t *tnz, *it;
   int *prog;
   int i4modes, rdq;
+  int py0, py1; /* macroblock rows covered by the current pass */
 } venc;
 
 PD_INLINE int sse_blk(const uint8_t *a, size_t as, const uint8_t *b, int bs,
@@ -5064,6 +5154,7 @@ static void enc_mb(venc *E, int mbx, int mby, uint8_t *lnz, uint8_t *il) {
   memset(&ts, 0, sizeof(ts));
   ts.prob = (const uint8_t(*)[8][3][11])E->prob;
   ts.pbase = &E->prob[0][0][0][0];
+  ts.ct = &E->ct;
 
   uint8_t best16[16 * BPS];
   int16_t blev[25][16];
@@ -5269,8 +5360,9 @@ static void enc_row(void *ctx, int row) {
   uint8_t lnz[9], il[4];
   memset(lnz, 0, sizeof(lnz));
   memset(il, M_DC, sizeof(il));
+  row += E->py0;
   for (int x = 0; x < E->mbw; x++) {
-    if (row > 0) {
+    if (row > E->py0) {
       int need = x + 2 < E->mbw ? x + 2 : E->mbw;
       while (__atomic_load_n(&E->prog[row - 1], __ATOMIC_ACQUIRE) < need) {
       }
@@ -5281,11 +5373,12 @@ static void enc_row(void *ctx, int row) {
 }
 
 static void venc_pass(venc *E) {
+  venc_costs((const uint8_t(*)[8][3][11])E->prob, &E->ct);
   memset(E->tnz, 0, (size_t)E->mbw * 9);
   memset(E->it, M_DC, (size_t)E->mbw * 4);
   for (int r = 0; r < E->mbh; r++) E->prog[r] = 0;
   vrow_ctx c = {E};
-  pd_parallel_for(E->mbh, E->threads, enc_row, &c);
+  pd_parallel_for(E->py1 - E->py0, E->threads, enc_row, &c);
 }
 
 /* Counts token decisions of the whole frame under the current contexts. */
@@ -5298,7 +5391,7 @@ static void venc_stats(venc *E, uint32_t (*st)[2]) {
   ts.st = st;
   ts.pbase = &E->prob[0][0][0][0];
   ts.prob = (const uint8_t(*)[8][3][11])E->prob;
-  for (int y = 0; y < E->mbh; y++) {
+  for (int y = E->py0; y < E->py1; y++) {
     uint8_t lnz[9] = {0};
     for (int x = 0; x < E->mbw; x++) {
       const vmb *mb = &E->mb[(size_t)y * E->mbw + x];
@@ -5402,8 +5495,9 @@ static int venc_pick_filter(venc *E) {
   (void)base;
   double sse[16];
   int y0 = 0, y1 = E->mbh;
-  if ((size_t)E->mbw * E->mbh > 8192) {
-    int band = (int)(8192 / E->mbw);
+  size_t cap = E->effort >= 8 ? 8192 : 1024;
+  if ((size_t)E->mbw * E->mbh > cap) {
+    int band = (int)(cap / E->mbw);
     if (band < 4) band = 4;
     if (band > E->mbh) band = E->mbh;
     y0 = (E->mbh - band) / 2;
@@ -5419,7 +5513,8 @@ static int venc_pick_filter(venc *E) {
     int lo = bl - step + 1 < 0 ? 0 : bl - step + 1, hi = bl + step - 1;
     if (hi > 63) hi = 63;
     nl = 0;
-    for (int l = lo; l <= hi && nl < 16; l += step >= 8 ? 2 : 1)
+    int fs = E->effort >= 8 ? 2 : 4;
+    for (int l = lo; l <= hi && nl < 16; l += step >= 8 ? fs : 1)
       if (l != bl) lv[nl++] = l;
     pd_parallel_for(nl, E->threads, vf_run, &j);
     double bs = venc_filter_sse(E, bl, 0, y0, y1);
@@ -5750,9 +5845,23 @@ static int vp8_encode(const uint32_t *argb, uint32_t w, uint32_t h,
     }
   venc_segments(&E, quality);
   memcpy(E.prob, default_coeff_probs, sizeof(E.prob));
+  /* rows above a partial band must read the same values on every run */
+  memset(E.ry, 128, yn);
+  memset(E.ru, 128, un);
+  memset(E.rv, 128, un);
+  E.py0 = 0;
+  E.py1 = E.mbh;
+  if (E.effort >= 5 && E.effort < 8 && E.mbh > 8) {
+    /* a quarter of the rows gives nearly the same token statistics */
+    int band = E.mbh / 4 < 4 ? 4 : E.mbh / 4;
+    E.py0 = (E.mbh - band) / 2;
+    E.py1 = E.py0 + band;
+  }
   venc_pass(&E);
   venc_stats(&E, st);
   venc_probs(&E, st, upd);
+  E.py0 = 0;
+  E.py1 = E.mbh;
   if (E.effort >= 5) {
     venc_pass(&E);
     memcpy(E.prob, default_coeff_probs, sizeof(E.prob));
