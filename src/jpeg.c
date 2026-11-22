@@ -1922,8 +1922,14 @@ static size_t sum_cost(const size_t *a, const size_t *b) {
   return *a + *b;
 }
 
+static const size_t no_cost = SIZE_MAX;
+
+PD_INLINE const size_t *cost_at(const size_t *cost, int i) {
+  return i < 0 ? &no_cost : &cost[i];
+}
+
 /* Exhaustive per-component choice of precision split and band split. */
-static int script_search(const jframe *f, int threads, jscan *out) {
+static int script_search(const jframe *f, int threads, int lite, jscan *out) {
   enum { BANDS = 1 + 2 * NSPLIT, PER = (MAXAL + 1) * BANDS + MAXAL * BANDS };
   int cap = f->nc * PER + 3 * 4;
   jscan *s = (jscan *)malloc(sizeof(jscan) * (size_t)cap);
@@ -1951,9 +1957,13 @@ static int script_search(const jframe *f, int threads, jscan *out) {
     bse[2 + 2 * k] = 63;
   }
   int first[4][BANDS][MAXAL + 1], ref[4][BANDS][MAXAL + 1];
+  /* fresh encodes gain ~0.25% from successive approximation at 2x the cost */
+  int maxal = lite ? 0 : MAXAL;
   for (int c = 0; c < f->nc; c++)
     for (int b = 0; b < BANDS; b++)
       for (int a = 0; a <= MAXAL; a++) {
+        first[c][b][a] = ref[c][b][a] = -1;
+        if (a > maxal) continue;
         first[c][b][a] = cand_add(s, &n, c, bss[b], bse[b], 0, a);
         if (a) ref[c][b][a] = cand_add(s, &n, c, bss[b], bse[b], a, a - 1);
       }
@@ -1974,8 +1984,8 @@ static int script_search(const jframe *f, int threads, jscan *out) {
       bc[b] = SIZE_MAX;
       bandA[c][b] = 0;
       for (int a = 0; a <= MAXAL; a++) {
-        size_t t = cost[first[c][b][a]];
-        for (int r = a; r >= 1; r--) t = sum_cost(&t, &cost[ref[c][b][r]]);
+        size_t t = *cost_at(cost, first[c][b][a]);
+        for (int r = a; r >= 1; r--) t = sum_cost(&t, cost_at(cost, ref[c][b][r]));
         if (t < bc[b]) {
           bc[b] = t;
           bandA[c][b] = a;
@@ -1993,9 +2003,10 @@ static int script_search(const jframe *f, int threads, jscan *out) {
         shareA[c] = -1;
       }
       for (int a = 1; a <= MAXAL; a++) {
-        t = sum_cost(&cost[first[c][1 + 2 * k][a]],
-                     &cost[first[c][2 + 2 * k][a]]);
-        for (int r = a; r >= 1; r--) t = sum_cost(&t, &cost[ref[c][0][r]]);
+        t = sum_cost(cost_at(cost, first[c][1 + 2 * k][a]),
+                     cost_at(cost, first[c][2 + 2 * k][a]));
+        for (int r = a; r >= 1; r--)
+          t = sum_cost(&t, cost_at(cost, ref[c][0][r]));
         if (t < best) {
           best = t;
           bestK[c] = k;
@@ -2366,7 +2377,7 @@ int pd_jpeg_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
   if (!prog)
     nsc = script_seq(f, sc);
   else if (o->effort >= 5)
-    nsc = script_search(f, o->threads, sc);
+    nsc = script_search(f, o->threads, o->effort < 8, sc);
   else
     nsc = script_simple(f, sc);
   err = jw_file(f, seg.p, seg.n, sc, nsc, prog, o->threads, out);
@@ -2406,7 +2417,7 @@ int pd_jpeg_optimize(const uint8_t *d, size_t n, const pd_options *o,
   C->segn = J->seg.n;
   C->nsc[0] = script_seq(f, C->sc[0]);
   C->prog[1] = 1;
-  C->nsc[1] = effort >= 5 ? script_search(f, threads, C->sc[1])
+  C->nsc[1] = effort >= 5 ? script_search(f, threads, 0, C->sc[1])
                           : script_simple(f, C->sc[1]);
   pd_parallel_for(2, threads, cand_task, C);
   int best = -1;
