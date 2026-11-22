@@ -13,6 +13,7 @@ export interface Options {
   threads?: number;
   lossless?: boolean;
   strip?: boolean;
+  /** jpeg, default true; false writes baseline */
   progressive?: boolean;
   subsample?: 444 | 422 | 420;
 }

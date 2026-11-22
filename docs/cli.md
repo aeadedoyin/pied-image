@@ -17,7 +17,7 @@ pied bench photo.png
 | `-o DIR` | output directory |
 | `--to FMT` | output format for batch convert |
 | `--lossless` | lossless WebP |
-| `--progressive` | progressive JPEG |
+| `--baseline` | baseline JPEG instead of the default progressive |
 | `--subsample 420\|422\|444` | JPEG chroma subsampling |
 | `--strip` | drop metadata |
 | `--in-place` | overwrite inputs (written through a temp file) |

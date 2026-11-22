@@ -2261,7 +2261,7 @@ int pd_jpeg_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
         (err = seg_icc(&seg, img->icc, img->icc_len)))
       goto done;
   }
-  int prog = o->progressive != 0, nsc;
+  int prog = o->progressive >= 0, nsc;
   if (!prog)
     nsc = script_seq(f, sc);
   else if (o->effort >= 5)

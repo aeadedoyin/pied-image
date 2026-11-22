@@ -108,7 +108,8 @@ static void read_opts(napi_env env, napi_value v, pd_options *o) {
   get_int(env, v, "threads", &o->threads);
   get_int(env, v, "lossless", &o->lossless);
   get_int(env, v, "strip", &o->strip);
-  get_int(env, v, "progressive", &o->progressive);
+  if (get_int(env, v, "progressive", &o->progressive) && !o->progressive)
+    o->progressive = -1;
   get_int(env, v, "subsample", &o->subsample);
 }
 

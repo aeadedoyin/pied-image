@@ -73,7 +73,7 @@ static void usage(void) {
           "  -q, --quality N    1..100 for lossy formats (default 90)\n"
           "  -j, --threads N    worker threads (default: all cores)\n"
           "  --lossless         lossless where the format allows (webp)\n"
-          "  --progressive      progressive jpeg\n"
+          "  --baseline         baseline jpeg (default is progressive)\n"
           "  --subsample N      jpeg chroma: 444, 422, 420\n"
           "  --strip            drop metadata\n\n"
           "formats: png jpeg webp gif bmp tga pnm qoi tiff ico icns pied\n"
@@ -217,6 +217,7 @@ int main(int argc, char **argv) {
     else if (TAKE("-s", "--subsample")) b.opt.subsample = atoi(v);
     else if (!strcmp(a, "--lossless")) b.opt.lossless = 1;
     else if (!strcmp(a, "--progressive")) b.opt.progressive = 1;
+    else if (!strcmp(a, "--baseline")) b.opt.progressive = -1;
     else if (!strcmp(a, "--strip")) b.opt.strip = 1;
     else if (!strcmp(a, "--in-place")) inplace = 1;
     else if (a[0] == '-' && a[1]) {

@@ -58,7 +58,7 @@ typedef struct pd_options {
   int threads;     /* 0 = all cores */
   int lossless;    /* webp: 1 forces VP8L */
   int strip;       /* drop metadata (ICC, EXIF, text) */
-  int progressive; /* jpeg: progressive output */
+  int progressive; /* jpeg: 0 auto (progressive), 1 on, -1 baseline */
   int subsample;   /* jpeg chroma: 0 auto, 444, 422, 420 */
 } pd_options;
 
