@@ -6,10 +6,26 @@ const pied = require('../js/index.js');
 
 const runtime = typeof Bun !== 'undefined' ? `bun ${Bun.version}` : `node ${process.version}`;
 const dir = path.join(__dirname, 'out', 'png');
-const files = fs.readdirSync(dir).filter((f) => /^[a-z0-9]+\.png$/.test(f)).map((f) => path.join(dir, f));
+const files = fs.existsSync(dir)
+  ? fs.readdirSync(dir).filter((f) => /^[a-z0-9]+\.png$/.test(f)).map((f) => path.join(dir, f))
+  : [];
+
+function synth() {
+  const out = [];
+  for (const [w, h, ch] of [[257, 193, 3], [128, 96, 4], [300, 40, 1], [64, 64, 2]]) {
+    const data = Buffer.alloc(w * h * ch);
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++)
+        for (let c = 0; c < ch; c++)
+          data[(y * w + x) * ch + c] = (x * (c + 1) + y * 3 + ((x * y) >> 4)) & 255;
+    out.push(pied.encodeSync({ width: w, height: h, channels: ch, depth: 8, data }, 'png', { effort: 1 }));
+  }
+  return out;
+}
 
 (async () => {
-  const src = fs.readFileSync(files[0]);
+  const bufs = files.length ? files.map((f) => fs.readFileSync(f)) : synth();
+  const src = bufs[0];
   assert.strictEqual(pied.detect(src), 'png');
 
   const img = await pied.decode(src);
@@ -29,7 +45,6 @@ const files = fs.readdirSync(dir).filter((f) => /^[a-z0-9]+\.png$/.test(f)).map(
   assert.ok(opt.length <= src.length);
 
   const t0 = Date.now();
-  const bufs = files.map((f) => fs.readFileSync(f));
   const res = await pied.optimizeMany(bufs, { effort: 4 });
   const ms = Date.now() - t0;
   const before = bufs.reduce((a, b) => a + b.length, 0);
@@ -40,5 +55,5 @@ const files = fs.readdirSync(dir).filter((f) => /^[a-z0-9]+\.png$/.test(f)).map(
   try { await pied.decode(Buffer.from('not an image')); } catch { threw = true; }
   assert.ok(threw, 'bad input rejects');
 
-  console.log(`${runtime}: ok, optimizeMany ${files.length} files ${before} -> ${after} bytes in ${ms} ms`);
+  console.log(`${runtime}: ok, optimizeMany ${bufs.length} files ${before} -> ${after} bytes in ${ms} ms`);
 })().catch((e) => { console.error(e); process.exit(1); });
