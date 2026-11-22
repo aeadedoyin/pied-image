@@ -407,6 +407,70 @@ static int pal_cmp_lum(const void *a, const void *b) {
   return x->c < y->c ? -1 : x->c > y->c;
 }
 
+/* chain colors that sit next to each other so filtered indices stay small */
+static void adjacency_order(const pd_image *img, const cmap *m, palent *e,
+                            int n) {
+  uint32_t *co = (uint32_t *)calloc((size_t)n * n, sizeof(uint32_t));
+  int16_t *row = (int16_t *)malloc(sizeof(int16_t) * 2 * img->width);
+  if (!co || !row) {
+    free(co);
+    free(row);
+    return;
+  }
+  const uint32_t w = img->width;
+  for (uint32_t y = 0; y < img->height; y++) {
+    int16_t *cur = row + (y & 1) * w, *up = row + (~y & 1) * w;
+    for (uint32_t x = 0; x < w; x++) {
+      uint32_t v[4];
+      fetch(img, (size_t)y * w + x, v);
+      int k = cmap_find(m, argb8(img, v));
+      cur[x] = (int16_t)k;
+      if (x && cur[x - 1] != k) {
+        co[k * n + cur[x - 1]]++;
+        co[cur[x - 1] * n + k]++;
+      }
+      if (y && up[x] != k) {
+        co[k * n + up[x]]++;
+        co[up[x] * n + k]++;
+      }
+    }
+  }
+  int seq[512], lo = 256, hi = 256;
+  uint8_t used[256] = {0};
+  uint32_t bv = 0;
+  int ba = 0, bb = 1;
+  for (int i = 0; i < n; i++)
+    for (int j = i + 1; j < n; j++)
+      if (co[i * n + j] > bv) {
+        bv = co[i * n + j];
+        ba = i;
+        bb = j;
+      }
+  seq[hi++] = ba;
+  seq[hi++] = bb;
+  used[ba] = used[bb] = 1;
+  uint64_t delta[256];
+  for (int k = 0; k < n; k++)
+    delta[k] = (uint64_t)co[k * n + ba] + co[k * n + bb];
+  while (hi - lo < n) {
+    int bk = -1;
+    for (int k = 0; k < n; k++)
+      if (!used[k] && (bk < 0 || delta[k] > delta[bk])) bk = k;
+    int64_t side = 0, len = hi - lo;
+    for (int t = 0; t < len; t++)
+      side += (len - 1 - 2 * t) * (int64_t)co[bk * n + seq[lo + t]];
+    if (side > 0) seq[--lo] = bk;
+    else seq[hi++] = bk;
+    used[bk] = 1;
+    for (int k = 0; k < n; k++) delta[k] += co[k * n + bk];
+  }
+  palent t[256];
+  for (int i = 0; i < n; i++) t[i] = e[seq[lo + i]];
+  memcpy(e, t, sizeof(palent) * (size_t)n);
+  free(co);
+  free(row);
+}
+
 static void make_palette(const pd_image *img, const pd_image_info *info,
                          int order, png_repr *r) {
   palent e[256];
@@ -429,7 +493,10 @@ static void make_palette(const pd_image *img, const pd_image_info *info,
     int k = cmap_find(&m, argb8(img, v));
     if (k >= 0) e[k].freq++;
   }
-  qsort(e, (size_t)n, sizeof(palent), order ? pal_cmp_lum : pal_cmp_freq);
+  if (order == 2)
+    adjacency_order(img, &m, e, n);
+  else
+    qsort(e, (size_t)n, sizeof(palent), order ? pal_cmp_lum : pal_cmp_freq);
   r->ct = 3;
   r->npal = n;
   r->ntrns = 0;
@@ -876,6 +943,8 @@ static int png_encode_ex(const pd_image *img, const pd_options *o,
     if ((err = add_repr(slots, &nslots, img, &r))) goto done;
     if (o->effort >= 4 && info.ncolors > 2) {
       make_palette(img, &info, 1, &r);
+      if ((err = add_repr(slots, &nslots, img, &r))) goto done;
+      make_palette(img, &info, 2, &r);
       if ((err = add_repr(slots, &nslots, img, &r))) goto done;
     }
   }
