@@ -3533,7 +3533,7 @@ static int enc_stream(const uint32_t *px, uint32_t w, uint32_t h, int level0,
   memset(&best, 0, sizeof(best));
   memset(&alt, 0, sizeof(alt));
   int err = mf_build(&m, px, w, h, sp->iters, sp->window);
-  tok *t = (tok *)malloc(sizeof(tok) * n);
+  tok *t = (tok *)calloc(n, sizeof(tok));
   sc.tmp = (tok *)malloc(sizeof(tok) * n);
   sc.cm = (cmodel *)malloc(sizeof(cmodel));
   sc.hist = (uint32_t *)malloc(4 * HSIZE(GMAX));
