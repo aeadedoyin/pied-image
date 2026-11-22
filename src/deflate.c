@@ -1264,6 +1264,35 @@ static int optimize_range(const uint8_t *buf, int32_t origin,
   return PD_OK;
 }
 
+/* filtered photo rows often code smaller as plain literals than as matches */
+static int literal_fallback(chunk *ck) {
+  const lzsym *s = ck->syms.s;
+  symvec out = {0};
+  for (size_t k = 0; k < ck->nblocks; k++) {
+    lzblock *b = &ck->blocks[k];
+    histo h;
+    memset(&h, 0, sizeof(h));
+    for (size_t p = b->ba; p < b->bb; p++) h.lit[ck->buf[p]]++;
+    int lit = dyn_block_bits(&h) < block_bits(s, b->sa, b->sb, b->bb - b->ba);
+    size_t sa = out.n;
+    if (lit) {
+      for (size_t p = b->ba; p < b->bb; p++)
+        if (sv_push(&out, ck->buf[p], 0)) goto nomem;
+    } else {
+      for (size_t i = b->sa; i < b->sb; i++)
+        if (sv_push(&out, s[i].v, s[i].d)) goto nomem;
+    }
+    b->sa = sa;
+    b->sb = out.n;
+  }
+  free(ck->syms.s);
+  ck->syms = out;
+  return PD_OK;
+nomem:
+  free(out.s);
+  return PD_ERR_NOMEM;
+}
+
 static void chunk_job(void *ctx, int idx) {
   chunk *ck = (chunk *)ctx + idx;
   effort_cfg cfg = cfg_for(ck->effort);
@@ -1281,6 +1310,7 @@ static void chunk_job(void *ctx, int idx) {
     size_t seg = ck->effort <= 3 ? 4096 : 1024;
     ck->err = split_blocks(ck->syms.s, ck->syms.n, ck->start, seg,
                            &ck->blocks, &ck->nblocks);
+    if (!ck->err) ck->err = literal_fallback(ck);
     return;
   }
 
@@ -1303,6 +1333,22 @@ static void chunk_job(void *ctx, int idx) {
   if (!ck->err)
     ck->err = optimize_range(ck->buf, s, &mc, s, e, cfg.iters, seed.s,
                              seed.n, cost, from, &best);
+  if (!ck->err) {
+    /* a lazy seed traps photo data in match-heavy parses */
+    symvec ls = {0}, lb = {0};
+    for (int32_t p = s; p < e && !ck->err; p++)
+      ck->err = sv_push(&ls, ck->buf[p], 0);
+    if (!ck->err)
+      ck->err = optimize_range(ck->buf, s, &mc, s, e, cfg.iters, ls.s, ls.n,
+                               cost, from, &lb);
+    if (!ck->err && syms_bits(lb.s, lb.n) < syms_bits(best.s, best.n)) {
+      free(best.s);
+      best = lb;
+      lb.s = NULL;
+    }
+    free(lb.s);
+    free(ls.s);
+  }
   lzblock *bl = NULL;
   size_t nb = 0;
   if (!ck->err)
