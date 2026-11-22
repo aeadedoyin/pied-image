@@ -12,6 +12,7 @@ dedicated tool for each format. Sizes are totals over a small corpus.
 | HEIC decode | 0.53 s | can't | 1.74 s | heif-dec 0.66 s |
 | AVIF decode | 33 ms | 31 ms | 98 ms | |
 | Node batch, PNG to JPEG q80 | 707 files/s | 681 files/s (libjpeg-turbo), 190 files/s (mozjpeg) | | |
+| Node batch, PNG to WebP q80 | 191 files/s | 156 files/s | | |
 | Node batch, PNG optimize | 17 files/s | 8 files/s, 18% bigger output | | |
 
 At equal file size, pied's lossy JPEG (progressive with trellis quantization)
