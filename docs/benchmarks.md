@@ -1,0 +1,19 @@
+# Benchmarks
+
+Measured on an Apple M4 Pro against sharp 0.34, ImageMagick 7.1 and the go-to
+dedicated tool for each format. Sizes are totals over a small corpus.
+
+| Task | pied | sharp | ImageMagick | Dedicated tool |
+|---|---|---|---|---|
+| PNG optimize | 2.04 MB (e9), 2.26 MB (e6, 0.7 s) | 2.49 MB | 2.23 MB | oxipng 1.96 MB |
+| JPEG lossless optimize | 8.96 MB | can't | can't | jpegtran 9.06 MB |
+| WebP lossless | 1.70 MB | 1.81 MB | 1.81 MB | cwebp 1.81 MB |
+| Lossless photo archive | PIED 12.23 MB | WebP 14.94 MB | | JPEG XL e7 12.37 MB |
+| HEIC decode | 0.53 s | can't | 1.74 s | heif-dec 0.66 s |
+| AVIF decode | 33 ms | 31 ms | 98 ms | |
+| Node batch, PNG to JPEG | 1,315 files/s | 681 files/s | | |
+
+At equal file size, pied's lossy JPEG is about 1.2 dB sharper than
+libjpeg-turbo but 0.3 to 0.6 dB behind mozjpeg. Its lossy WebP is within
+0.1 dB of libwebp. For PNG, oxipng still produces files about 4% smaller.
+
