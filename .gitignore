@@ -1,7 +1,21 @@
+# build output
 build/
 *.o
+*.a
 *.node
+*.dSYM/
+
+# local corpora and scratch
 bench/data/
 bench/out/
 test/out/
+
+# node
+node_modules/
+*.tgz
+
+# agent and editor context
+.claude/
 _notes/
+.weave-summary
+.DS_Store
