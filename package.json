@@ -1,0 +1,24 @@
+{
+  "name": "pied-image",
+  "version": "0.1.0",
+  "description": "Zero-dependency image codec and optimizer written in C, for Node.js and Bun",
+  "main": "js/index.js",
+  "types": "js/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./js/index.d.ts",
+      "import": "./js/index.mjs",
+      "require": "./js/index.js"
+    }
+  },
+  "bin": { "pied": "build/pied" },
+  "files": ["src", "js", "Makefile"],
+  "scripts": {
+    "install": "make",
+    "build": "make",
+    "test": "make test"
+  },
+  "engines": { "node": ">=18", "bun": ">=1.0" },
+  "os": ["darwin", "linux"],
+  "license": "MIT"
+}

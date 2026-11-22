@@ -1,0 +1,7 @@
+build/
+*.o
+*.node
+bench/data/
+bench/out/
+test/out/
+_notes/
