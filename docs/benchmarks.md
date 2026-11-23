@@ -9,6 +9,7 @@ dedicated tool for each format. Sizes are totals over a small corpus.
 | JPEG lossless optimize | 8.96 MB | can't | can't | jpegtran 9.06 MB |
 | WebP lossless | 1.70 MB | 1.81 MB | 1.81 MB | cwebp 1.81 MB |
 | Lossless photo archive | PIED 12.23 MB | WebP 14.94 MB | | JPEG XL e7 12.37 MB |
+| AVIF encode, equal quality | 7.4 s, 9% to 15% fewer bytes | 9.2 s (libaom) | | |
 | HEIC decode | 0.53 s | can't | 1.74 s | heif-dec 0.66 s |
 | AVIF decode | 33 ms | 31 ms | 98 ms | |
 | Node batch, PNG to JPEG q80 | 707 files/s | 681 files/s (libjpeg-turbo), 190 files/s (mozjpeg) | | |

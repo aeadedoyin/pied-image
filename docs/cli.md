@@ -16,9 +16,9 @@ pied bench photo.png
 | `-j N` | worker threads (default: all cores) |
 | `-o DIR` | output directory |
 | `--to FMT` | output format for batch convert |
-| `--lossless` | lossless WebP |
+| `--lossless` | lossless WebP or AVIF |
 | `--baseline` | baseline JPEG instead of the default progressive |
-| `--subsample 420\|422\|444` | JPEG chroma subsampling |
+| `--subsample 420\|422\|444` | JPEG or AVIF chroma subsampling |
 | `--strip` | drop metadata |
 | `--in-place` | overwrite inputs (written through a temp file) |
 
