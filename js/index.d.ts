@@ -1,8 +1,8 @@
 /// <reference types="node" />
 
 export type Format =
-  | 'png' | 'jpeg' | 'jpg' | 'webp' | 'gif' | 'bmp' | 'tga' | 'pnm' | 'ppm'
-  | 'pgm' | 'pam' | 'qoi' | 'tiff' | 'tif' | 'ico' | 'icns' | 'pied';
+  | 'png' | 'jpeg' | 'jpg' | 'webp' | 'avif' | 'gif' | 'bmp' | 'tga' | 'pnm'
+  | 'ppm' | 'pgm' | 'pam' | 'qoi' | 'tiff' | 'tif' | 'ico' | 'icns' | 'pied';
 
 export interface Options {
   /** 0..9, default 6 */

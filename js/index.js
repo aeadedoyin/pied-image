@@ -26,10 +26,10 @@ function load() {
 const native = load();
 
 const FORMATS = [
-  'png', 'jpeg', 'webp', 'gif', 'bmp', 'tga', 'pnm', 'qoi', 'tiff', 'ico',
-  'icns', 'pied',
+  'png', 'jpeg', 'webp', 'avif', 'gif', 'bmp', 'tga', 'pnm', 'qoi', 'tiff',
+  'ico', 'icns', 'pied',
 ];
-const DECODE_ONLY = ['heic', 'heif', 'avif'];
+const DECODE_ONLY = ['heic', 'heif'];
 
 const bytes = (b) => {
   if (b instanceof Uint8Array) return b;

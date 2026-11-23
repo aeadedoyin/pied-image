@@ -72,12 +72,12 @@ static void usage(void) {
           "  -e, --effort N     0..9 compression effort (default 6)\n"
           "  -q, --quality N    1..100 for lossy formats (default 90)\n"
           "  -j, --threads N    worker threads (default: all cores)\n"
-          "  --lossless         lossless where the format allows (webp)\n"
+          "  --lossless         lossless where the format allows (webp, avif)\n"
           "  --baseline         baseline jpeg (default is progressive)\n"
-          "  --subsample N      jpeg chroma: 444, 422, 420\n"
+          "  --subsample N      jpeg/avif chroma: 444, 422, 420\n"
           "  --strip            drop metadata\n\n"
-          "formats: png jpeg webp gif bmp tga pnm qoi tiff ico icns pied\n"
-          "decode only: heic heif avif\n",
+          "formats: png jpeg webp avif gif bmp tga pnm qoi tiff ico icns pied\n"
+          "decode only: heic heif\n",
           PD_VERSION);
 }
 

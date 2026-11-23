@@ -31,12 +31,18 @@ function synth() {
   const img = await pied.decode(src);
   assert.ok(img.width > 0 && img.data.length === img.width * img.height * img.channels * (img.depth / 8));
 
-  for (const fmt of ['png', 'pied', 'qoi', 'bmp', 'tiff', 'webp']) {
+  for (const fmt of ['png', 'pied', 'qoi', 'bmp', 'tiff', 'webp', 'avif']) {
+    if (fmt === 'avif' && img.depth !== 8) continue;
     let enc;
     try { enc = await pied.encode(img, fmt, { lossless: true }); } catch (e) { console.log(`  skip ${fmt}: ${e.message}`); continue; }
     const back = pied.decodeSync(enc);
     assert.ok(Buffer.from(back.data).equals(Buffer.from(img.data)) || back.channels !== img.channels, `${fmt} round trip`);
   }
+
+  const avif = pied.convertSync(src, 'avif', { quality: 60 });
+  assert.strictEqual(pied.detect(avif), 'avif');
+  const av = pied.decodeSync(avif);
+  assert.ok(av.width === img.width && av.height === img.height, 'avif size');
 
   const jpg = pied.convertSync(src, 'jpeg', { quality: 80 });
   assert.strictEqual(pied.detect(jpg), 'jpeg');
