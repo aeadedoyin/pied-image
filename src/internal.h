@@ -140,6 +140,7 @@ int pd_ico_decode(const uint8_t *d, size_t n, pd_image *out);
 int pd_ico_encode(const pd_image *img, const pd_options *o, pd_buf *out);
 
 int pd_heif_decode(const uint8_t *d, size_t n, pd_image *out);
+int pd_avif_encode(const pd_image *img, const pd_options *o, pd_buf *out);
 int pd_icns_decode(const uint8_t *d, size_t n, pd_image *out);
 int pd_icns_encode(const pd_image *img, const pd_options *o, pd_buf *out);
 

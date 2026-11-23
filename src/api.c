@@ -30,7 +30,7 @@ static const codec codecs[PD_FMT_COUNT] = {
     [PD_FMT_PIED] = {"pied", "pp", pd_pied_decode, pd_pied_encode, NULL},
     [PD_FMT_ICO] = {"ico", "cur", pd_ico_decode, pd_ico_encode, NULL},
     [PD_FMT_HEIF] = {"heic", "heif", pd_heif_decode, NULL, NULL},
-    [PD_FMT_AVIF] = {"avif", NULL, pd_heif_decode, NULL, NULL},
+    [PD_FMT_AVIF] = {"avif", NULL, pd_heif_decode, pd_avif_encode, NULL},
     [PD_FMT_ICNS] = {"icns", NULL, pd_icns_decode, pd_icns_encode, NULL},
 };
 
@@ -164,7 +164,7 @@ int pd_optimize(const uint8_t *d, size_t n, const pd_options *o,
   int err;
   if (codecs[f].opt) {
     err = codecs[f].opt(d, n, o, &b);
-  } else if (codecs[f].dec && codecs[f].enc) {
+  } else if (codecs[f].dec && codecs[f].enc && f != PD_FMT_AVIF) {
     pd_image img;
     err = codecs[f].dec(d, n, &img);
     if (!err) {
