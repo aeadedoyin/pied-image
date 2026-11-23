@@ -2,70 +2,7 @@
 #include "internal.h"
 #include <stdlib.h>
 #include <string.h>
-
-#define ADST_FLIPADST 7
-#define BLOCK_INVALID 22
-#define DCT_DCT 0
-#define DCT_FLIPADST 5
-#define FLIPADST_ADST 8
-#define FLIPADST_DCT 4
-#define FLIPADST_FLIPADST 6
-#define H_ADST 13
-#define H_DCT 11
-#define H_FLIPADST 15
-#define IDTX 9
-#define SEG_LVL_ALT_LF_Y_V 1
-#define SEG_LVL_SKIP 6
-#define TX_CLASS_2D 0
-#define TX_CLASS_HORIZ 1
-#define TX_CLASS_VERT 2
-#define V_ADST 12
-#define V_DCT 10
-#define V_FLIPADST 14
-
-enum {
-  BLOCK_4X4 = 0,
-  DC_PRED = 0,
-  PARTITION_NONE = 0,
-  RESTORE_NONE = 0,
-  TX_4X4 = 0,
-  TX_SET_DCTONLY = 0,
-  PARTITION_HORZ = 1,
-  RESTORE_WIENER = 1,
-  TX_8X8 = 1,
-  TX_SET_INTER_1 = 1,
-  TX_SET_INTRA_1 = 1,
-  V_PRED = 1,
-  PARTITION_VERT = 2,
-  RESTORE_SGRPROJ = 2,
-  TX_16X16 = 2,
-  TX_SET_INTER_2 = 2,
-  TX_SET_INTRA_2 = 2,
-  BLOCK_8X8 = 3,
-  PARTITION_SPLIT = 3,
-  TX_32X32 = 3,
-  TX_SET_INTER_3 = 3,
-  PARTITION_HORZ_A = 4,
-  TX_64X64 = 4,
-  PARTITION_HORZ_B = 5,
-  PARTITION_VERT_A = 6,
-  PARTITION_VERT_B = 7,
-  D67_PRED = 8,
-  PARTITION_HORZ_4 = 8,
-  PARTITION_VERT_4 = 9,
-  SMOOTH_PRED = 9,
-  TX_16X32 = 9,
-  SMOOTH_V_PRED = 10,
-  TX_32X16 = 10,
-  SMOOTH_H_PRED = 11,
-  TX_32X64 = 11,
-  BLOCK_64X64 = 12,
-  TX_64X32 = 12,
-  UV_CFL_PRED = 13,
-  BLOCK_128X128 = 15,
-  TX_16X64 = 17,
-  TX_64X16 = 18,
-};
+#include "av1_int.h"
 
 static const int8_t Wiener_Taps_Mid[3] = {
   3, -7, 15
@@ -73,10 +10,10 @@ static const int8_t Wiener_Taps_Mid[3] = {
 static const int8_t Sgrproj_Xqd_Mid[2] = {
   -32, 31
 };
-static const uint8_t Max_Tx_Depth[22] = {
+const uint8_t Max_Tx_Depth[22] = {
   0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 2, 2, 3, 3, 4, 4
 };
-static const uint8_t Subsampled_Size[22][2][2] = {
+const uint8_t Subsampled_Size[22][2][2] = {
   {
     {0, 0}, {0, 0},
   },
@@ -144,7 +81,7 @@ static const uint8_t Subsampled_Size[22][2][2] = {
     {21, 22}, {8, 19},
   },
 };
-static const uint8_t Tx_Type_In_Set_Intra[3][16] = {
+const uint8_t Tx_Type_In_Set_Intra[3][16] = {
   {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
   {1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0},
   {1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0},
@@ -155,10 +92,10 @@ static const uint8_t Tx_Type_In_Set_Inter[4][16] = {
   {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0},
   {1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0},
 };
-static const uint8_t Tx_Type_Intra_Inv_Set1[7] = {
+const uint8_t Tx_Type_Intra_Inv_Set1[7] = {
   9, 0, 10, 11, 3, 1, 2
 };
-static const uint8_t Tx_Type_Intra_Inv_Set2[5] = {
+const uint8_t Tx_Type_Intra_Inv_Set2[5] = {
   9, 0, 3, 1, 2
 };
 static const uint8_t Tx_Type_Inter_Inv_Set1[16] = {
@@ -188,7 +125,7 @@ static const uint8_t Sgrproj_Xqd_Max[2] = {
 static const uint8_t Intra_Edge_Kernel[3][5] = {
   {0, 4, 8, 4, 0}, {0, 5, 6, 5, 0}, {2, 4, 4, 4, 2},
 };
-static const uint16_t Dc_Qlookup[3][256] = {
+const uint16_t Dc_Qlookup[3][256] = {
   {4, 8, 8, 9, 10, 11, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 23,
    24, 25, 26, 26, 27, 28, 29, 30, 31, 32, 32, 33, 34, 35, 36, 37, 38, 38, 39,
    40, 41, 42, 43, 43, 44, 45, 46, 47, 48, 48, 49, 50, 51, 52, 53, 53, 54, 55,
@@ -246,7 +183,7 @@ static const uint16_t Dc_Qlookup[3][256] = {
    13501, 13913, 14343, 14807, 15290, 15812, 16356, 16943, 17575, 18237,
    18949, 19718, 20521, 21387},
 };
-static const uint16_t Ac_Qlookup[3][256] = {
+const uint16_t Ac_Qlookup[3][256] = {
   {4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
    45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
@@ -306,7 +243,7 @@ static const uint16_t Ac_Qlookup[3][256] = {
    24126, 24590, 25070, 25551, 26047, 26559, 27071, 27599, 28143, 28687,
    29247},
 };
-static const uint16_t Cos128_Lookup[65] = {
+const uint16_t Cos128_Lookup[65] = {
   4096, 4095, 4091, 4085, 4076, 4065, 4052, 4036, 4017, 3996, 3973, 3948, 3920,
    3889, 3857, 3822, 3784, 3745, 3703, 3659, 3612, 3564, 3513, 3461, 3406, 3349,
    3290, 3229, 3166, 3102, 3035, 2967, 2896, 2824, 2751, 2675, 2598, 2520, 2440,
@@ -316,7 +253,7 @@ static const uint16_t Cos128_Lookup[65] = {
 static const uint8_t Transform_Row_Shift[19] = {
   0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2
 };
-static const uint8_t Cdef_Uv_Dir[2][2][8] = {
+const uint8_t Cdef_Uv_Dir[2][2][8] = {
   {
     {0, 1, 2, 3, 4, 5, 6, 7}, {1, 2, 2, 2, 3, 4, 6, 0},
   },
@@ -327,13 +264,13 @@ static const uint8_t Cdef_Uv_Dir[2][2][8] = {
 static const uint16_t Div_Table[9] = {
   0, 840, 420, 280, 210, 168, 140, 120, 105
 };
-static const uint8_t Cdef_Pri_Taps[2][2] = {
+const uint8_t Cdef_Pri_Taps[2][2] = {
   {4, 2}, {3, 3},
 };
-static const uint8_t Cdef_Sec_Taps[2][2] = {
+const uint8_t Cdef_Sec_Taps[2][2] = {
   {2, 1}, {2, 1},
 };
-static const int8_t Cdef_Directions[8][2][2] = {
+const int8_t Cdef_Directions[8][2][2] = {
   {
     {-1, 1}, {-2, 2},
   },
@@ -399,10 +336,10 @@ static const uint8_t Sgr_Params[16][4] = {
   {2, 68, 1, 15}, {0, 0, 1, 5}, {0, 0, 1, 8}, {0, 0, 1, 11}, {0, 0, 1, 14},
   {2, 30, 0, 0}, {2, 75, 0, 0},
 };
-static const uint8_t Intra_Mode_Context[13] = {
+const uint8_t Intra_Mode_Context[13] = {
   0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0
 };
-static const uint8_t Coeff_Base_Ctx_Offset[19][5][5] = {
+const uint8_t Coeff_Base_Ctx_Offset[19][5][5] = {
   {
     {0, 1, 6, 6, 0}, {1, 6, 6, 21, 0}, {6, 6, 21, 21, 0}, {6, 21, 21, 21, 0},
     {0, 0, 0, 0, 0},
@@ -480,10 +417,10 @@ static const uint8_t Coeff_Base_Ctx_Offset[19][5][5] = {
     {16, 16, 21, 21, 21}, {16, 16, 21, 21, 21},
   },
 };
-static const uint8_t Coeff_Base_Pos_Ctx_Offset[3] = {
+const uint8_t Coeff_Base_Pos_Ctx_Offset[3] = {
   26, 31, 36
 };
-static const uint8_t Filter_Intra_Mode_To_Intra_Dir[5] = {
+const uint8_t Filter_Intra_Mode_To_Intra_Dir[5] = {
   0, 1, 2, 6, 0
 };
 static const uint16_t Default_Scan_4x4[16] = {
@@ -856,22 +793,22 @@ static const uint16_t Default_Scan_32x8[256] = {
    187, 156, 125, 94, 63, 250, 219, 188, 157, 126, 95, 251, 220, 189, 158, 127,
    252, 221, 190, 159, 253, 222, 191, 254, 223, 255
 };
-static const uint8_t Mi_Width_Log2[22] = {
+const uint8_t Mi_Width_Log2[22] = {
   0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 0, 2, 1, 3, 2, 4
 };
-static const uint8_t Mi_Height_Log2[22] = {
+const uint8_t Mi_Height_Log2[22] = {
   0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4, 5, 4, 5, 2, 0, 3, 1, 4, 2
 };
-static const uint8_t Num_4x4_Blocks_Wide[22] = {
+const uint8_t Num_4x4_Blocks_Wide[22] = {
   1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 1, 4, 2, 8, 4, 16
 };
-static const uint8_t Num_4x4_Blocks_High[22] = {
+const uint8_t Num_4x4_Blocks_High[22] = {
   1, 2, 1, 2, 4, 2, 4, 8, 4, 8, 16, 8, 16, 32, 16, 32, 4, 1, 8, 2, 16, 4
 };
-static const uint8_t Max_Tx_Size_Rect[22] = {
+const uint8_t Max_Tx_Size_Rect[22] = {
   0, 5, 6, 1, 7, 8, 2, 9, 10, 3, 11, 12, 4, 4, 4, 4, 13, 14, 15, 16, 17, 18
 };
-static const uint8_t Partition_Subsize[10][22] = {
+const uint8_t Partition_Subsize[10][22] = {
   {0, 22, 22, 3, 22, 22, 6, 22, 22, 9, 22, 22, 12, 22, 22, 15, 22, 22, 22, 22,
    22, 22},
   {22, 22, 22, 2, 22, 22, 5, 22, 22, 8, 22, 22, 11, 22, 22, 14, 22, 22, 22,
@@ -893,10 +830,10 @@ static const uint8_t Partition_Subsize[10][22] = {
   {22, 22, 22, 22, 22, 22, 16, 22, 22, 18, 22, 22, 20, 22, 22, 22, 22, 22, 22,
    22, 22, 22},
 };
-static const uint8_t Split_Tx_Size[19] = {
+const uint8_t Split_Tx_Size[19] = {
   0, 0, 1, 2, 3, 0, 0, 1, 1, 2, 2, 3, 3, 5, 6, 7, 8, 9, 10
 };
-static const uint8_t Mode_To_Txfm[14] = {
+const uint8_t Mode_To_Txfm[14] = {
   0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 1, 2, 3, 0
 };
 static const int8_t Palette_Color_Context[9] = {
@@ -959,25 +896,25 @@ static const int8_t Intra_Filter_Taps[5][8][7] = {
     {-8, 0, 0, 12, 0, 1, 11}, {-7, 0, 0, 1, 12, 1, 9},
   },
 };
-static const uint8_t Tx_Size_Sqr[19] = {
+const uint8_t Tx_Size_Sqr[19] = {
   0, 1, 2, 3, 4, 0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 1, 1, 2, 2
 };
-static const uint8_t Tx_Size_Sqr_Up[19] = {
+const uint8_t Tx_Size_Sqr_Up[19] = {
   0, 1, 2, 3, 4, 1, 1, 2, 2, 3, 3, 4, 4, 2, 2, 3, 3, 4, 4
 };
-static const uint8_t Tx_Width[19] = {
+const uint8_t Tx_Width[19] = {
   4, 8, 16, 32, 64, 4, 8, 8, 16, 16, 32, 32, 64, 4, 16, 8, 32, 16, 64
 };
-static const uint8_t Tx_Height[19] = {
+const uint8_t Tx_Height[19] = {
   4, 8, 16, 32, 64, 8, 4, 16, 8, 32, 16, 64, 32, 16, 4, 32, 8, 64, 16
 };
-static const uint8_t Tx_Width_Log2[19] = {
+const uint8_t Tx_Width_Log2[19] = {
   2, 3, 4, 5, 6, 2, 3, 3, 4, 4, 5, 5, 6, 2, 4, 3, 5, 4, 6
 };
-static const uint8_t Tx_Height_Log2[19] = {
+const uint8_t Tx_Height_Log2[19] = {
   2, 3, 4, 5, 6, 3, 2, 4, 3, 5, 4, 6, 5, 4, 2, 5, 3, 6, 4
 };
-static const uint8_t Adjusted_Tx_Size[19] = {
+const uint8_t Adjusted_Tx_Size[19] = {
   0, 1, 2, 3, 3, 5, 6, 7, 8, 9, 10, 3, 3, 13, 14, 15, 16, 9, 10
 };
 static const int16_t Gaussian_Sequence[2048] = {
@@ -9744,38 +9681,6 @@ enum {
   OBU_RFH = 7
 };
 
-#define MAXTILE 64
-
-static inline int imin(int a, int b) { return a < b ? a : b; }
-static inline int imax(int a, int b) { return a > b ? a : b; }
-static inline int clip3(int lo, int hi, int v) {
-  return v < lo ? lo : v > hi ? hi : v;
-}
-static inline int iabs(int v) { return v < 0 ? -v : v; }
-static inline int rnd2(int v, int n) {
-  return n ? (v + (1 << (n - 1))) >> n : v;
-}
-static inline int64_t rnd2l(int64_t v, int n) {
-  return n ? (v + ((int64_t)1 << (n - 1))) >> n : v;
-}
-static inline int rnd2s(int v, int n) {
-  return v >= 0 ? rnd2(v, n) : -rnd2(-v, n);
-}
-static inline int flog2(uint32_t v) {
-  int r = 0;
-  while (v >>= 1)
-    r++;
-  return r;
-}
-static inline int clog2(int x) {
-  if (x < 2)
-    return 0;
-  int i = 1, p = 2;
-  while (p < x)
-    i++, p <<= 1;
-  return i;
-}
-
 typedef struct {
   const uint8_t *p;
   size_t n, pos; /* pos in bits */
@@ -9831,45 +9736,6 @@ static int rns(br_t *b, int n) {
     return v;
   return (v << 1) - m + (int)rb(b, 1);
 }
-
-typedef struct {
-  int profile, still, reduced;
-  int op_idc;
-  int timing, equal_pic, decoder_model, bdl, brt_len, fpt_len;
-  int op_cnt, op_idc_all[32], dm_op[32];
-  int fwb, fhb, max_w, max_h;
-  int fid, dfid_len, afid_len;
-  int sb128, filter_intra, edge_filter, order_hint, oh_bits;
-  int force_sct, force_imv;
-  int superres, cdef, lr;
-  int bd, mono, ssx, ssy, cdesc, cp, tc, mc, range, sep_uv;
-  int grain;
-  int valid;
-} seq_t;
-
-typedef struct {
-  int apply, seed, ny, nc[2];
-  int py[16][2], pc[2][16][2];
-  int csfl, scaling, lag, ar_y[24], ar_c[2][25], ar_shift, scale_shift;
-  int mult[2], lmult[2], off[2], overlap, clip;
-} grain_t;
-
-typedef struct {
-  int type, show, showable, err_res, no_cdf_upd, sct, imv;
-  int fso, w, h, upw, use_sr, sr_denom, mi_cols, mi_rows;
-  int intrabc;
-  int tcols, trows, tcl2, trl2, cstart[MAXTILE + 1], rstart[MAXTILE + 1];
-  int tsb;
-  int base_q, dq[3][2], using_qm, qm[3];
-  int seg_on, fen[8][8], fdat[8][8], seg_pre, seg_last;
-  int dq_on, dq_res, dlf_on, dlf_res, dlf_multi;
-  int lossless[8], coded_lossless, all_lossless, qml[3][8];
-  int lfl[4], sharp, lf_delta, ref_delta[8], mode_delta[2];
-  int cdef_damp, cdef_bits, cdef_y[8][2], cdef_uv[8][2];
-  int lr_type[3], uses_lr, lr_size[3];
-  int tx_select, reduced_tx;
-  grain_t g;
-} fh_t;
 
 static int parse_seq(br_t *b, seq_t *s) {
   memset(s, 0, sizeof(*s));
@@ -10347,30 +10213,9 @@ static int parse_fh(br_t *b, const seq_t *s, fh_t *f, int tid, int sid) {
   return b->err ? PD_ERR_CORRUPT : PD_OK;
 }
 
-
-typedef struct {
-  uint16_t yf[5][5][14], uvn[13][14], uvc[13][15], ang[8][8], ibc[3];
-  uint16_t p8[4][5], p16[4][11], p32[4][11], p64[4][11], p128[4][9];
-  uint16_t seg[3][9], tx8[3][3], tx16[3][4], tx32[3][4], tx64[3][4];
-  uint16_t txs[21][3], fim[6], fi[22][3], skip[3][3];
-  uint16_t paly[7][3][3], paluv[2][3], palys[7][8], paluvs[7][8];
-  uint16_t pcol[2][7][5][9];
-  uint16_t dq[5], dlf[5], dlfm[4][5];
-  uint16_t itx1[2][13][8], itx2[3][13][6];
-  uint16_t etx1[2][17], etx2[13], etx3[4][3];
-  uint16_t cfls[9], cfla[6][17], wien[3], sgr[3], rtype[4];
-  uint16_t mvj[5], mvc[2][12], mvc0[2][3], mvc0fr[2][2][5], mvc0hp[2][3];
-  uint16_t mvfr[2][5], mvhp[2][3], mvs[2][3], mvb[2][10][3];
-  uint16_t txb[5][13][3];
-  uint16_t eob16[2][2][6], eob32[2][2][7], eob64[2][2][8];
-  uint16_t eob128[2][2][9], eob256[2][2][10], eob512[2][11], eob1024[2][12];
-  uint16_t eobx[5][2][9][3], dcs[2][3][3], cbe[5][2][4][4];
-  uint16_t cb[5][2][42][5], br[5][2][21][5];
-} cdf_t;
-
 #define CPY(dst, src) memcpy(dst, src, sizeof(dst))
 
-static void init_cdfs(cdf_t *c, int base_q) {
+void init_cdfs(cdf_t *c, int base_q) {
   CPY(c->yf, Default_Intra_Frame_Y_Mode_Cdf);
   CPY(c->uvn, Default_Uv_Mode_Cfl_Not_Allowed_Cdf);
   CPY(c->uvc, Default_Uv_Mode_Cfl_Allowed_Cdf);
@@ -10452,66 +10297,6 @@ static void init_cdfs(cdf_t *c, int base_q) {
   CPY(c->cb, Default_Coeff_Base_Cdf[q]);
   CPY(c->br, Default_Coeff_Br_Cdf[q]);
 }
-
-typedef struct {
-  int type, wiener[2][3], sgr_set, sgr[2];
-} lru_t;
-
-typedef struct dec dec_t;
-
-typedef struct {
-  dec_t *d;
-  const uint8_t *p, *end;
-  uint64_t dif; /* inverted stream bits; the top 16 hold SymbolValue */
-  int cnt;      /* bits held below SymbolValue */
-  uint32_t rng;
-  int no_upd;
-  cdf_t cdf;
-  int r0, r1, c0, c1;
-  int cur_q, dlf[4], read_deltas;
-  int ref_sgr[3][2], ref_wiener[3][2][3];
-  uint8_t *alvl[3], *adc[3];
-  uint8_t llvl[3][32], ldc[3][32];
-  uint16_t (*apal)[2][8];
-  uint16_t lpal[32][2][8];
-  uint8_t bdec[3][34][34];
-  int mi_row, mi_col, mi_size, bw4, bh4, has_chroma;
-  int avail_u, avail_l, avail_uc, avail_lc;
-  int skip, seg_id, lossless, ymode, uvmode, angle_y, angle_uv;
-  int cfl_u, cfl_v, use_fi, fi_mode, pal_y, pal_uv, is_inter, use_ibc;
-  uint16_t pal[3][8];
-  uint8_t cmap[2][64 * 64];
-  int tx_size, max_luma_w, max_luma_h, ptx;
-  const uint16_t *scan;
-  int mv[2];
-  int32_t quant[1024 + 64];
-  uint8_t lev[(32 + 4) * (32 + 4)];
-  int32_t res[64 * 64];
-  int err;
-} tile_t;
-
-struct dec {
-  seq_t s;
-  fh_t f;
-  int bd, np, ssx, ssy;
-  uint16_t *pl[3];
-  int stride[3], pw[3], ph[3];
-  int ms, mr; /* mi array stride and rows */
-  uint8_t *misz, *skip, *ymode, *uvmode, *seg, *itx, *pal0, *pal1, *isint;
-  uint8_t *txtype, *lftx[3];
-  int8_t (*dlf)[4];
-  int lfv[8][4][4];
-  int32_t (*mvs)[2];
-  int8_t *cdef_idx;
-  int cdef_stride;
-  lru_t *lr[3];
-  int lr_cols[3], lr_rows[3];
-  cdf_t cdf0;
-  const uint8_t *tdata[MAXTILE * MAXTILE];
-  size_t tsize[MAXTILE * MAXTILE];
-  int ntiles;
-  int *terr;
-};
 
 static inline void sd_fill(tile_t *t) {
   while (t->cnt <= 40) {
@@ -10639,10 +10424,6 @@ static int signed_subexp(tile_t *t, int low, int high, int k, int r) {
 }
 
 
-#define MI(a, r, c) (d->a[(size_t)(r) * (size_t)d->ms + (size_t)(c)])
-#define BW(bs) (4 * Num_4x4_Blocks_Wide[bs])
-#define BH(bs) (4 * Num_4x4_Blocks_High[bs])
-
 static const uint16_t *const scan_def[19] = {
     Default_Scan_4x4,   Default_Scan_8x8,   Default_Scan_16x16,
     Default_Scan_32x32, Default_Scan_32x32, Default_Scan_4x8,
@@ -10737,7 +10518,7 @@ static void transform_type(tile_t *t, int x4, int y4, int txsz) {
     memset(&MI(txtype, y4 + j, x4), tt, (size_t)(Tx_Width[txsz] >> 2));
 }
 
-static const uint16_t *get_scan(int txsz, int ptx) {
+const uint16_t *get_scan(int txsz, int ptx) {
   if (txsz == TX_16X64)
     return Default_Scan_16x32;
   if (txsz == TX_64X16)
@@ -11563,7 +11344,7 @@ static void edge_upsample(int *buf, int n, int bd) {
   }
 }
 
-static void predict_intra(tile_t *t, int plane, int x, int y, int hl, int ha,
+void predict_intra(tile_t *t, int plane, int x, int y, int hl, int ha,
                           int har, int hbl, int mode, int lw, int lh) {
   dec_t *d = t->d;
   uint16_t *pl = d->pl[plane];
@@ -11683,20 +11464,25 @@ static void predict_intra(tile_t *t, int plane, int x, int y, int hl, int ha,
       dy = Dr_Intra_Derivative[pa - 90];
     else if (pa > 180)
       dy = Dr_Intra_Derivative[270 - pa];
-    for (int i = 0; i < h; i++) {
-      uint16_t *o = out + (size_t)i * st;
-      for (int j = 0; j < w; j++) {
-        int v;
-        if (pa < 90) {
-          int idx = (i + 1) * dx;
+    if (pa < 90) {
+      int mb = (w + h - 1) << ua;
+      for (int i = 0; i < h; i++) {
+        uint16_t *o = out + (size_t)i * st;
+        int idx = (i + 1) * dx;
+        int sh = ((idx << ua) >> 1) & 0x1f;
+        for (int j = 0; j < w; j++) {
           int base = (idx >> (6 - ua)) + (j << ua);
-          int sh = ((idx << ua) >> 1) & 0x1f;
-          int mb = (w + h - 1) << ua;
           if (base < mb)
-            v = rnd2(A[base] * (32 - sh) + A[base + 1] * sh, 5);
+            o[j] = (uint16_t)rnd2(A[base] * (32 - sh) + A[base + 1] * sh, 5);
           else
-            v = A[mb];
-        } else if (pa > 90 && pa < 180) {
+            o[j] = (uint16_t)A[mb];
+        }
+      }
+    } else if (pa > 90 && pa < 180) {
+      for (int i = 0; i < h; i++) {
+        uint16_t *o = out + (size_t)i * st;
+        for (int j = 0; j < w; j++) {
+          int v;
           int idx = (j << 6) - (i + 1) * dx;
           int base = idx >> (6 - ua);
           if (base >= -(1 << ua)) {
@@ -11708,18 +11494,27 @@ static void predict_intra(tile_t *t, int plane, int x, int y, int hl, int ha,
             int sh = ((idx * (1 << ul)) >> 1) & 0x1f;
             v = rnd2(L[base] * (32 - sh) + L[base + 1] * sh, 5);
           }
-        } else if (pa > 180) {
-          int idx = (j + 1) * dy;
-          int base = (idx >> (6 - ul)) + (i << ul);
-          int sh = ((idx << ul) >> 1) & 0x1f;
-          v = rnd2(L[base] * (32 - sh) + L[base + 1] * sh, 5);
-        } else if (pa == 90) {
-          v = A[j];
-        } else {
-          v = L[i];
+          o[j] = (uint16_t)v;
         }
-        o[j] = (uint16_t)v;
       }
+    } else if (pa > 180) {
+      for (int j = 0; j < w; j++) {
+        int idx = (j + 1) * dy;
+        int sh = ((idx << ul) >> 1) & 0x1f, b0 = idx >> (6 - ul);
+        for (int i = 0; i < h; i++) {
+          int base = b0 + (i << ul);
+          out[(size_t)i * st + (size_t)j] =
+              (uint16_t)rnd2(L[base] * (32 - sh) + L[base + 1] * sh, 5);
+        }
+      }
+    } else if (pa == 90) {
+      for (int i = 0; i < h; i++)
+        for (int j = 0; j < w; j++)
+          out[(size_t)i * st + (size_t)j] = (uint16_t)A[j];
+    } else {
+      for (int i = 0; i < h; i++)
+        for (int j = 0; j < w; j++)
+          out[(size_t)i * st + (size_t)j] = (uint16_t)L[i];
     }
     return;
   }
@@ -11787,7 +11582,7 @@ static void predict_intra(tile_t *t, int plane, int x, int y, int hl, int ha,
   }
 }
 
-static void predict_cfl(tile_t *t, int plane, int sx, int sy, int txsz) {
+void predict_cfl(tile_t *t, int plane, int sx, int sy, int txsz) {
   dec_t *d = t->d;
   int w = Tx_Width[txsz], h = Tx_Height[txsz];
   int ssx = d->ssx, ssy = d->ssy, mx = (1 << d->bd) - 1;
@@ -12078,12 +11873,12 @@ static void iwht(int32_t *T, int sh) {
 }
 
 /* 0 DCT, 1 ADST, 2 identity; index by tx type */
-static const uint8_t row_kind[16] = {0, 0, 1, 1, 0, 1, 1, 1,
+const uint8_t row_kind[16] = {0, 0, 1, 1, 0, 1, 1, 1,
                                      1, 2, 2, 0, 2, 1, 2, 1};
-static const uint8_t col_kind[16] = {0, 1, 0, 1, 1, 0, 1, 1,
+const uint8_t col_kind[16] = {0, 1, 0, 1, 1, 0, 1, 1,
                                      1, 2, 0, 2, 1, 2, 1, 2};
 
-static void tx1d(int32_t *T, int kind, int n, int r, int lossless, int pass) {
+void tx1d(int32_t *T, int kind, int n, int r, int lossless, int pass) {
   if (lossless) {
     iwht(T, pass ? 0 : 2);
   } else if (kind == 0) {
@@ -12100,7 +11895,7 @@ static void tx1d(int32_t *T, int kind, int n, int r, int lossless, int pass) {
   }
 }
 
-static void reconstruct(tile_t *t, int plane, int x, int y, int txsz, int eob) {
+void reconstruct(tile_t *t, int plane, int x, int y, int txsz, int eob) {
   dec_t *d = t->d;
   fh_t *f = &d->f;
   int bd = d->bd;
@@ -12688,7 +12483,7 @@ static void tile_task(void *ctx, int i) {
 }
 
 
-static void lf_strength(const fh_t *f, int seg, int i, int dl, int *v) {
+void lf_strength(const fh_t *f, int seg, int i, int dl, int *v) {
   int l = clip3(0, 63, dl + f->lfl[i]);
   if (seg_feature(f, seg, SEG_LVL_ALT_LF_Y_V + i))
     l = clip3(0, 63, f->fdat[seg][SEG_LVL_ALT_LF_Y_V + i] + l);
@@ -12788,7 +12583,7 @@ static void lf_sample(uint16_t *q0, ptrdiff_t s, int plane, int limit,
 #undef Q
 }
 
-static void lf_edge(dec_t *d, int plane, int pass, int row, int col) {
+void lf_edge(dec_t *d, int plane, int pass, int row, int col) {
   int ssx = plane ? d->ssx : 0, ssy = plane ? d->ssy : 0;
   int dx = pass == 0, dy = pass == 1;
   int x = col * 4, y = row * 4;
@@ -12866,7 +12661,7 @@ typedef struct {
   uint16_t *dst[3];
 } cdef_job;
 
-static void cdef_dir(const dec_t *d, int r, int c, int *ydir, int *var) {
+void cdef_dir(const dec_t *d, int r, int c, int *ydir, int *var) {
   int cost[8] = {0}, part[8][15];
   memset(part, 0, sizeof(part));
   size_t st = (size_t)d->stride[0];
@@ -12922,7 +12717,7 @@ static inline int cdef_con(int diff, int th, int adj) {
   return diff < 0 ? -v : v;
 }
 
-static void cdef_filter(const dec_t *d, uint16_t *dst, int plane, int r, int c,
+void cdef_filter(const dec_t *d, uint16_t *dst, int plane, int r, int c,
                         int pri, int sec, int damp, int dir) {
   int ssx = plane ? d->ssx : 0, ssy = plane ? d->ssy : 0;
   int x0 = (c * 4) >> ssx, y0 = (r * 4) >> ssy;
@@ -13602,7 +13397,7 @@ static void predict_ibc(tile_t *t) {
   }
 }
 
-static void dec_free(dec_t *d) {
+void dec_free(dec_t *d) {
   free(d->misz);
   free(d->lftx[0]);
   free(d->dlf);
@@ -13615,7 +13410,7 @@ static void dec_free(dec_t *d) {
   free(d->terr);
 }
 
-static int dec_alloc(dec_t *d) {
+int dec_alloc(dec_t *d) {
   fh_t *f = &d->f;
   d->ms = (f->mi_cols + 31) & ~31;
   d->mr = (f->mi_rows + 31) & ~31;
@@ -13675,7 +13470,7 @@ static uint16_t *plane_dup(const uint16_t *src, size_t n) {
 }
 
 /* the returned planes are owned by the caller */
-static int postfilter(dec_t *d, uint16_t *out[3], size_t ost[3]) {
+int postfilter(dec_t *d, uint16_t *out[3], size_t ost[3]) {
   fh_t *f = &d->f;
   int np = d->np;
   if (f->lfl[0] || f->lfl[1])
