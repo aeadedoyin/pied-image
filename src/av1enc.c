@@ -1335,7 +1335,7 @@ static void init_nets(void) {
   }
 }
 
-/* L vectors at once, coefficient-major (v[i * L + lane]) */
+/* batching L vectors lets the compiler vectorize across lanes */
 static void fwd_lanes(float *v, float *tmp, int L, int kind, int n, float g) {
   int N = 1 << n;
   if (kind == 2) {
@@ -1734,7 +1734,7 @@ static void recon_txb(tile_t *t, int plane, int sx, int sy, int txsz, int ptx,
 static const uint8_t type_order[7] = {DCT_DCT, ADST_ADST, ADST_DCT, DCT_ADST,
                                       IDTX,    V_DCT,     H_DCT};
 
-/* replay re-codes the levels in st instead of choosing new ones */
+/* replay: the write pass must emit the levels the search chose */
 static void enc_plane(tenc_t *te, int plane, int txsz, int replay, txs_t *st,
                       int64_t *Dout, int *Rout, int *nz) {
   aenc_t *E = te->E;
