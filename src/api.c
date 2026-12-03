@@ -174,7 +174,8 @@ int pd_encode_anim(const pd_anim *a, pd_format f, const pd_options *o,
   if ((unsigned)f >= PD_FMT_COUNT || !codecs[f].enc) return PD_ERR_UNSUPPORTED;
   pd_options tmp;
   o = opts(o, &tmp);
-  if (a->count == 1 || (f != PD_FMT_GIF && f != PD_FMT_WEBP)) {
+  if (a->count == 1 ||
+      (f != PD_FMT_GIF && f != PD_FMT_WEBP && f != PD_FMT_PNG)) {
     pd_image first = a->frames[0].image;
     if (!first.icc_len) {
       first.icc = a->icc;
@@ -183,8 +184,9 @@ int pd_encode_anim(const pd_anim *a, pd_format f, const pd_options *o,
     return pd_encode(&first, f, o, out, len);
   }
   pd_buf b = {0};
-  int err = f == PD_FMT_GIF ? pd_gif_encode_anim(a, o, &b)
-                            : pd_webp_encode_anim(a, o, &b);
+  int err = f == PD_FMT_GIF    ? pd_gif_encode_anim(a, o, &b)
+            : f == PD_FMT_WEBP ? pd_webp_encode_anim(a, o, &b)
+                               : pd_png_encode_anim(a, o, &b);
   return finish(&b, err, out, len);
 }
 
@@ -219,7 +221,7 @@ int pd_convert(const uint8_t *d, size_t n, pd_format f, const pd_options *o,
                uint8_t **out, size_t *len) {
   pd_format src = pd_detect(d, n);
   int src_anim = src == PD_FMT_GIF || src == PD_FMT_WEBP || src == PD_FMT_PNG;
-  if (src_anim && (f == PD_FMT_GIF || f == PD_FMT_WEBP)) {
+  if (src_anim && (f == PD_FMT_GIF || f == PD_FMT_WEBP || f == PD_FMT_PNG)) {
     pd_anim a;
     int err = pd_decode_anim(d, n, &a);
     if (err) return err;

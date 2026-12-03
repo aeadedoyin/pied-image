@@ -1401,3 +1401,249 @@ int pd_png_decode_anim(const uint8_t *d, size_t n, pd_anim *out) {
   if (err) pd_anim_free(out);
   return err;
 }
+
+typedef struct {
+  uint32_t r[4]; /* x, y, w, h */
+  uint32_t ms;
+  int blend;
+  uint8_t *rgba;
+  pd_buf z;
+  int err;
+} apng_frame;
+
+typedef struct {
+  apng_frame *f;
+  const png_repr *repr;
+  int effort, threads;
+} apng_ctx;
+
+/* The still encoder's filter trials, run on one frame's rect. */
+static void apng_compress(void *vctx, int i) {
+  apng_ctx *c = (apng_ctx *)vctx;
+  apng_frame *f = &c->f[i];
+  pd_image view = {f->r[2], f->r[3], 4, 8, f->rgba, NULL, 0};
+  repr_slot slot;
+  slot.repr = *c->repr;
+  if ((f->err = make_rows(&view, &slot.repr, &slot.rows, &slot.rb))) return;
+  png_plan plan = plan_for(c->effort, slot.repr.ct == 3 || slot.repr.bd < 8);
+  trial tr[F_N];
+  memset(tr, 0, sizeof(tr));
+  for (int k = 0; k < plan.nstrat; k++) tr[k].strat = plan.strats[k];
+  trial_ctx tc = {&view, &slot, tr, plan.trial_effort, 0, 1, 0};
+  int best = 0;
+  if (plan.nstrat > 1) {
+    for (int k = 0; k < plan.nstrat; k++) run_trial(&tc, k);
+    for (int k = 0; k < plan.nstrat; k++) {
+      if (tr[k].err) f->err = tr[k].err;
+      if (tr[k].size < tr[best].size) best = k;
+    }
+  }
+  if (!f->err) {
+    trial_ctx fc = {&view, &slot, tr, plan.final_effort, 0, c->threads, 1};
+    run_trial(&fc, best);
+    f->err = tr[best].err;
+    f->z = tr[best].z;
+  }
+  free(slot.rows);
+}
+
+static int put_fctl(pd_buf *o, uint32_t *seq, const apng_frame *f) {
+  uint8_t b[26];
+  uint32_t v[5] = {(*seq)++, f->r[2], f->r[3], f->r[0], f->r[1]};
+  for (int k = 0; k < 5; k++) {
+    b[k * 4] = (uint8_t)(v[k] >> 24);
+    b[k * 4 + 1] = (uint8_t)(v[k] >> 16);
+    b[k * 4 + 2] = (uint8_t)(v[k] >> 8);
+    b[k * 4 + 3] = (uint8_t)v[k];
+  }
+  b[20] = (uint8_t)(f->ms >> 8);
+  b[21] = (uint8_t)f->ms;
+  b[22] = 1000 >> 8;
+  b[23] = 1000 & 255;
+  b[24] = 0;
+  b[25] = (uint8_t)f->blend;
+  return put_chunk(o, C_fcTL, b, 26);
+}
+
+static int write_apng(const pd_anim *a, const png_repr *r, apng_frame *fr,
+                      int nfr, const pd_options *o, pd_buf *out) {
+  uint8_t ihdr[13] = {0}, actl[8];
+  pd_buf tmp = {0};
+  for (int k = 0; k < 4; k++) {
+    ihdr[k] = (uint8_t)(a->width >> (24 - 8 * k));
+    ihdr[4 + k] = (uint8_t)(a->height >> (24 - 8 * k));
+    actl[k] = (uint8_t)((uint32_t)nfr >> (24 - 8 * k));
+    actl[4 + k] = (uint8_t)(a->loop >> (24 - 8 * k));
+  }
+  ihdr[8] = (uint8_t)r->bd;
+  ihdr[9] = (uint8_t)r->ct;
+  int err = pd_buf_put(out, png_sig, 8);
+  if (!err) err = put_chunk(out, C_IHDR, ihdr, 13);
+  if (!err && a->icc_len && !o->strip) {
+    static const uint8_t name[] = "ICC Profile";
+    if (pd_buf_put(&tmp, name, sizeof(name)) || pd_buf_u8(&tmp, 0) ||
+        pd_deflate(a->icc, a->icc_len, 9, 1, &tmp))
+      err = PD_ERR_NOMEM;
+    if (!err) err = put_chunk(out, C_iCCP, tmp.p, tmp.n);
+  }
+  if (!err) err = put_chunk(out, C_acTL, actl, 8);
+  if (!err && r->ct == 3) {
+    err = put_chunk(out, C_PLTE, r->pal, (size_t)r->npal * 3);
+    if (!err && r->ntrns)
+      err = put_chunk(out, C_tRNS, r->trns, (size_t)r->ntrns);
+  }
+  uint32_t seq = 0;
+  for (int i = 0; i < nfr && !err; i++) {
+    err = put_fctl(out, &seq, &fr[i]);
+    if (err) break;
+    if (!i) {
+      err = put_chunk(out, C_IDAT, fr[i].z.p, fr[i].z.n);
+      continue;
+    }
+    tmp.n = 0;
+    if (pd_buf_be32(&tmp, seq++) || pd_buf_put(&tmp, fr[i].z.p, fr[i].z.n))
+      err = PD_ERR_NOMEM;
+    else
+      err = put_chunk(out, C_fdAT, tmp.p, tmp.n);
+  }
+  if (!err) err = put_chunk(out, C_IEND, NULL, 0);
+  pd_buf_free(&tmp);
+  return err;
+}
+
+/* One color type and palette must serve every frame, so it is chosen from
+ * the pixels of all frame rects together. */
+static void apng_repr(const apng_frame *fr, int nfr, png_repr *r,
+                      uint8_t *all, size_t total) {
+  size_t k = 0;
+  for (int i = 0; i < nfr; i++) {
+    size_t n = (size_t)fr[i].r[2] * fr[i].r[3] * 4;
+    memcpy(all + k, fr[i].rgba, n);
+    k += n;
+  }
+  pd_image view = {1, (uint32_t)total, 4, 8, all, NULL, 0};
+  pd_image_info info;
+  pd_image_analyze(&view, &info);
+  memset(r, 0, sizeof(*r));
+  if (info.ncolors <= 256) {
+    make_palette(&view, &info, 0, r);
+    /* ffmpeg 9 misdraws sub-byte palette frames that do not fill the canvas */
+    r->bd = 8;
+    return;
+  }
+  r->bd = 8;
+  if (info.is_gray)
+    r->ct = info.has_alpha ? 4 : 0;
+  else
+    r->ct = info.has_alpha ? 6 : 2;
+}
+
+static void zero_clear(uint8_t *px, size_t npix) {
+  for (size_t i = 0; i < npix; i++, px += 4)
+    if (!px[3]) memset(px, 0, 4);
+}
+
+int pd_png_encode_anim(const pd_anim *a, const pd_options *o, pd_buf *out) {
+  if (!a->count || !a->width || !a->height) return PD_ERR_ARG;
+  pd_options dflt;
+  pd_options_default(&dflt);
+  if (!o) o = &dflt;
+  uint32_t cw = a->width, ch = a->height;
+  size_t npix = (size_t)cw * ch, total = 0;
+  apng_frame *fr = (apng_frame *)calloc(a->count, sizeof(apng_frame));
+  uint8_t *shown = (uint8_t *)calloc(npix, 4);
+  uint8_t *cur = (uint8_t *)malloc(npix * 4), *all = NULL;
+  int nfr = 0, err = PD_OK;
+  if (!fr || !shown || !cur) {
+    err = PD_ERR_NOMEM;
+    goto done;
+  }
+  for (uint32_t i = 0; i < a->count; i++) {
+    pd_image tmp;
+    const uint8_t *px;
+    if ((err = pd_anim_rgba(a, i, &tmp, &px))) goto done;
+    memcpy(cur, px, npix * 4);
+    pd_image_free(&tmp);
+    zero_clear(cur, npix);
+    uint32_t ms = a->frames[i].duration > 65535 ? 65535
+                                                : a->frames[i].duration;
+    apng_frame *prev = nfr ? &fr[nfr - 1] : NULL;
+    if (prev && prev->ms + ms <= 65535 && !memcmp(cur, shown, npix * 4)) {
+      prev->ms += ms;
+      continue;
+    }
+    apng_frame *f = &fr[nfr++];
+    uint32_t x0 = 0, y0 = 0, x1 = cw - 1, y1 = ch - 1;
+    if (prev) {
+      x0 = cw;
+      y0 = ch;
+      x1 = y1 = 0;
+      for (uint32_t y = 0; y < ch; y++)
+        for (uint32_t x = 0; x < cw; x++) {
+          size_t k = ((size_t)y * cw + x) * 4;
+          if (!memcmp(cur + k, shown + k, 4)) continue;
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          y1 = y;
+        }
+      if (x0 > x1) x0 = x1 = y0 = y1 = 0;
+    }
+    f->r[0] = x0;
+    f->r[1] = y0;
+    f->r[2] = x1 - x0 + 1;
+    f->r[3] = y1 - y0 + 1;
+    f->ms = ms;
+    size_t n = (size_t)f->r[2] * f->r[3];
+    if (!(f->rgba = (uint8_t *)malloc(n * 4))) {
+      err = PD_ERR_NOMEM;
+      goto done;
+    }
+    int can_blend = prev != NULL;
+    for (uint32_t y = 0; y < f->r[3]; y++)
+      for (uint32_t x = 0; x < f->r[2]; x++) {
+        size_t k = ((size_t)(y0 + y) * cw + x0 + x) * 4;
+        memcpy(f->rgba + ((size_t)y * f->r[2] + x) * 4, cur + k, 4);
+        if (memcmp(cur + k, shown + k, 4) && cur[k + 3] != 255)
+          can_blend = 0;
+      }
+    if (can_blend) {
+      f->blend = 1;
+      for (uint32_t y = 0; y < f->r[3]; y++)
+        for (uint32_t x = 0; x < f->r[2]; x++) {
+          size_t k = ((size_t)(y0 + y) * cw + x0 + x) * 4;
+          if (!memcmp(cur + k, shown + k, 4))
+            memset(f->rgba + ((size_t)y * f->r[2] + x) * 4, 0, 4);
+        }
+    }
+    total += n;
+    uint8_t *t = shown;
+    shown = cur;
+    cur = t;
+  }
+  if (nfr == 1) {
+    pd_image one = {cw, ch, 4, 8, fr[0].rgba, a->icc, a->icc_len};
+    err = pd_png_encode(&one, o, out);
+    goto done;
+  }
+  png_repr r;
+  if (!(all = (uint8_t *)malloc(total * 4))) {
+    err = PD_ERR_NOMEM;
+    goto done;
+  }
+  apng_repr(fr, nfr, &r, all, total);
+  apng_ctx ctx = {fr, &r, o->effort, 1};
+  pd_parallel_for(nfr, o->threads, apng_compress, &ctx);
+  for (int i = 0; i < nfr && !err; i++) err = fr[i].err;
+  if (!err) err = write_apng(a, &r, fr, nfr, o, out);
+done:
+  for (int i = 0; fr && i < nfr; i++) {
+    free(fr[i].rgba);
+    pd_buf_free(&fr[i].z);
+  }
+  free(fr);
+  free(shown);
+  free(cur);
+  free(all);
+  return err;
+}

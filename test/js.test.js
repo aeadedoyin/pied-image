@@ -64,7 +64,7 @@ function synth() {
         data.set([40 * k, 200, x * 5, 255], (y * 48 + x) * 4);
     return { width: 48, height: 32, channels: 4, depth: 8, data, duration: 40 + 20 * k };
   });
-  for (const fmt of ['gif', 'webp']) {
+  for (const fmt of ['gif', 'webp', 'png']) {
     const enc = await pied.encodeAnimation({ loop: 3, frames }, fmt, { lossless: true });
     assert.strictEqual(pied.detect(enc), fmt);
     const back = await pied.decodeAnimation(enc);

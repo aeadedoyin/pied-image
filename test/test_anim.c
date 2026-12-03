@@ -548,6 +548,8 @@ static void encode_tests(void) {
   for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
     char nm[64];
     roundtrip(t[i].src, t[i].name, PD_FMT_GIF, t[i].psnr, NULL);
+    snprintf(nm, sizeof(nm), "%s_apng", t[i].name);
+    roundtrip(t[i].src, nm, PD_FMT_PNG, 0, NULL);
     snprintf(nm, sizeof(nm), "%s_ll", t[i].name);
     roundtrip(t[i].src, nm, PD_FMT_WEBP, 0, &ll);
     snprintf(nm, sizeof(nm), "%s_q75", t[i].name);
@@ -603,6 +605,7 @@ static void api_tests(void) {
     pd_format to;
     uint32_t frames;
   } conv[] = {{OUT "a_opt.gif", PD_FMT_WEBP, 4},
+              {OUT "a_opt.gif", PD_FMT_PNG, 4},
               {OUT "ff_opt.png", PD_FMT_GIF, 4},
               {OUT "ff_opt.png", PD_FMT_WEBP, 4},
               {OUT "w_opt_lossy.webp", PD_FMT_GIF, 4},
