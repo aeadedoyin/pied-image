@@ -5933,6 +5933,63 @@ static void venc_free(venc *E) {
 
 PD_INLINE uint8_t clamp8i(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
 
+typedef struct {
+  const venc *E;
+  const uint32_t *argb;
+  const uint8_t *u0, *v0;
+  int band;
+} vsuv;
+
+/* Box chroma blurs under fancy upsampling; one Newton step on RGB error. */
+static void sharp_uv_band(void *ctx, int bi) {
+  const vsuv *j = (const vsuv *)ctx;
+  const venc *E = j->E;
+  const int w = E->w, h = E->h, cw = (w + 1) >> 1, ch = (h + 1) >> 1;
+  const size_t uvs = E->uvs;
+  int k0 = bi * j->band, k1 = k0 + j->band < ch ? k0 + j->band : ch;
+  uint8_t *rgb = (uint8_t *)malloc((size_t)w * 3);
+  int *eu = (int *)malloc(sizeof(int) * 2 * (size_t)cw), *ev = eu + cw;
+  for (int k = k0; k < k1 && rgb && eu; k++) {
+    memset(eu, 0, sizeof(int) * 2 * (size_t)cw);
+    const uint8_t *su = j->u0 + (size_t)k * uvs, *sv = j->v0 + (size_t)k * uvs;
+    for (int r = 2 * k; r <= 2 * k + 1 && r < h; r++) {
+      int far = r & 1 ? (r + 1 < h ? k + 1 : k) : (k ? k - 1 : 0);
+      ups_pair(E->sy + (size_t)r * E->ys, NULL, su, sv,
+               j->u0 + (size_t)far * uvs, j->v0 + (size_t)far * uvs, rgb, NULL,
+               w, 3);
+      const uint32_t *src = j->argb + (size_t)r * w;
+      for (int x = 0; x < w; x++) {
+        uint32_t c = src[x];
+        const uint8_t *q = rgb + (size_t)x * 3;
+        int dr = (int)((c >> 16) & 255) - q[0];
+        int dg = (int)((c >> 8) & 255) - q[1], db = (int)(c & 255) - q[2];
+        eu[x >> 1] += 33050 * db - 6419 * dg;
+        ev[x >> 1] += 26149 * dr - 13320 * dg;
+      }
+    }
+    uint8_t *du = E->su + (size_t)k * uvs, *dv = E->sv + (size_t)k * uvs;
+    /* Newton step: squared RGB gain of U or V times the 9/16 tap */
+    for (int i = 0; i < cw; i++) {
+      du[i] = clamp8i(su[i] + eu[i] / 4 / 38800);
+      dv[i] = clamp8i(sv[i] + ev[i] / 4 / 29600);
+    }
+  }
+  free(rgb);
+  free(eu);
+}
+
+static void venc_sharp_uv(venc *E, const uint32_t *argb) {
+  size_t un = E->uvs * (size_t)E->mbh * 8;
+  uint8_t *u0 = (uint8_t *)malloc(2 * un);
+  if (!u0) return;
+  memcpy(u0, E->su, un);
+  memcpy(u0 + un, E->sv, un);
+  vsuv j = {E, argb, u0, u0 + un, 16};
+  int ch = (E->h + 1) >> 1;
+  pd_parallel_for((ch + j.band - 1) / j.band, E->threads, sharp_uv_band, &j);
+  free(u0);
+}
+
 /* Encodes ARGB pixels as a VP8 key frame. */
 static int vp8_encode(const uint32_t *argb, uint32_t w, uint32_t h,
                       const pd_options *o, pd_buf *out) {
@@ -5998,6 +6055,7 @@ static int vp8_encode(const uint32_t *argb, uint32_t w, uint32_t h,
       E.sv[(size_t)y * E.uvs + x] =
           clamp8i((28800 * r - 24116 * g - 4684 * b + (128 << 18) + (1 << 17)) >> 18);
     }
+  venc_sharp_uv(&E, argb);
   venc_segments(&E, quality);
   memcpy(E.prob, default_coeff_probs, sizeof(E.prob));
   /* rows above a partial band must read the same values on every run */
