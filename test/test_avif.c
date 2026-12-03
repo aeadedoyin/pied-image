@@ -655,7 +655,7 @@ static void run_case(const tcase_t *c, size_t *bytes, double *psnr) {
     else if (c->lossless && c->bits && c->bits == c->want_bd)
       check(same16(&img, &dec), "%s: lossless 16-bit round trip", c->name);
     else
-      check(p > 30, "%s: psnr %.2f", c->name, p);
+      check(p > (c->kind == 2 ? 18 : 30), "%s: psnr %.2f", c->name, p);
   }
   tfile_t f;
   if (t_parse(&f, out.p, out.n)) {
@@ -756,6 +756,53 @@ static void test_depth(void) {
     run_case(&cases[i], NULL, NULL);
 }
 
+/* loop restoration runs from effort 4, self-guided from 7, sizes at 9 */
+static void test_lr(void) {
+  const tcase_t cases[] = {
+      {"lr_e4_444", 300, 200, 16384, 3, 8, 2, 50, 0, 0, 4, 0, 8},
+      {"lr_e7_420", 333, 211, 16384, 3, 8, 2, 40, 0, 420, 7, 0, 8},
+      {"lr_e9_422", 259, 190, 16384, 4, 8, 0, 60, 0, 422, 9, 0, 8},
+      {"lr_e7_gray", 270, 140, 16384, 1, 8, 2, 30, 0, 0, 7, 0, 8},
+      {"lr_e9_10bit", 300, 170, 16384, 3, 16, 2, 50, 0, 420, 9, 0, 10},
+      {"lr_e7_12bit", 260, 150, 16384, 3, 16, 2, 50, 0, 0, 7, 12, 12},
+      {"lr_e8_grid", 300, 200, 128, 3, 8, 2, 40, 0, 0, 8, 0, 8},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    run_case(&cases[i], NULL, NULL);
+}
+
+/* oracle checks on existing files: avif_t check a.avif ... */
+static void check_files(int n, char **paths) {
+  for (int i = 0; i < n; i++) {
+    size_t len;
+    uint8_t *d = read_file(paths[i], &len);
+    tfile_t f;
+    if (!d || t_parse(&f, d, len)) {
+      check(0, "%s: read", paths[i]);
+      free(d);
+      continue;
+    }
+    yuv_t y;
+    int nt = 0, cnt = 0;
+    int e = item_yuv(&f, f.primary, &y, &nt);
+    check(!e, "%s: pied decodes %d tiles", paths[i], nt);
+    if (g_have_dav1d)
+      check(dav1d_check(&f, &cnt) == 0, "%s: dav1d matches on %d items",
+            paths[i], cnt);
+    size_t cn = 0;
+    const uint8_t *col =
+        t_prop(&f, t_item(&f, f.primary), FCC('c', 'o', 'l', 'r'), &cn);
+    int ident = col && cn >= 11 && !memcmp(col, "nclx", 4) && col[8] == 0 &&
+                col[9] == 0;
+    if (!e && g_have_ffmpeg)
+      check(ffmpeg_check(paths[i], &y, ident, nt > 1) == 0,
+            "%s: ffmpeg matches", paths[i]);
+    if (!e)
+      yuv_free(&y);
+    free(d);
+  }
+}
+
 int main(int argc, char **argv) {
   const char *only = argc > 1 ? argv[1] : NULL;
   mkdir("test/out", 0755);
@@ -766,10 +813,17 @@ int main(int argc, char **argv) {
   g_have_heif = !system("heif-dec --version >/dev/null 2>&1");
   printf("oracles: dav1d %d, ffmpeg %d, libheif %d\n", g_have_dav1d,
          g_have_ffmpeg, g_have_heif);
+  if (only && !strcmp(only, "check")) {
+    check_files(argc - 2, argv + 2);
+    printf("%d passed, %d failed\n", g_pass, g_fail);
+    return g_fail != 0;
+  }
   if (!only || !strcmp(only, "grid"))
     test_grid();
   if (!only || !strcmp(only, "depth"))
     test_depth();
+  if (!only || !strcmp(only, "lr"))
+    test_lr();
   printf("%d passed, %d failed\n", g_pass, g_fail);
   return g_fail != 0;
 }

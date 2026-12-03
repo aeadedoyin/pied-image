@@ -4,10 +4,10 @@
 #include <string.h>
 #include "av1_int.h"
 
-static const int8_t Wiener_Taps_Mid[3] = {
+const int8_t Wiener_Taps_Mid[3] = {
   3, -7, 15
 };
-static const int8_t Sgrproj_Xqd_Mid[2] = {
+const int8_t Sgrproj_Xqd_Mid[2] = {
   -32, 31
 };
 const uint8_t Max_Tx_Depth[22] = {
@@ -107,19 +107,19 @@ static const uint8_t Tx_Type_Inter_Inv_Set2[12] = {
 static const uint8_t Tx_Type_Inter_Inv_Set3[2] = {
   9, 0
 };
-static const int8_t Wiener_Taps_Min[3] = {
+const int8_t Wiener_Taps_Min[3] = {
   -5, -23, -17
 };
-static const uint8_t Wiener_Taps_Max[3] = {
+const uint8_t Wiener_Taps_Max[3] = {
   10, 8, 46
 };
-static const uint8_t Wiener_Taps_K[3] = {
+const uint8_t Wiener_Taps_K[3] = {
   1, 2, 3
 };
-static const int8_t Sgrproj_Xqd_Min[2] = {
+const int8_t Sgrproj_Xqd_Min[2] = {
   -96, -32
 };
-static const uint8_t Sgrproj_Xqd_Max[2] = {
+const uint8_t Sgrproj_Xqd_Max[2] = {
   31, 95
 };
 static const uint8_t Intra_Edge_Kernel[3][5] = {
@@ -330,7 +330,7 @@ static const int16_t Upscale_Filter[64][8] = {
   {0, 1, -3, 8, 126, -6, 2, 0}, {0, 1, -3, 6, 127, -4, 1, 0},
   {0, 1, -2, 4, 127, -3, 1, 0}, {0, 0, -1, 2, 128, -1, 0, 0},
 };
-static const uint8_t Sgr_Params[16][4] = {
+const uint8_t Sgr_Params[16][4] = {
   {2, 12, 1, 4}, {2, 15, 1, 6}, {2, 18, 1, 8}, {2, 21, 1, 9}, {2, 24, 1, 10},
   {2, 29, 1, 11}, {2, 36, 1, 12}, {2, 45, 1, 13}, {2, 56, 1, 14},
   {2, 68, 1, 15}, {0, 0, 1, 5}, {0, 0, 1, 8}, {0, 0, 1, 11}, {0, 0, 1, 14},
@@ -12331,7 +12331,7 @@ static void decode_partition(tile_t *t, int r, int c, int bs) {
   }
 }
 
-static int count_units(int unit, int size) {
+int count_units(int unit, int size) {
   return imax((size + (unit >> 1)) / unit, 1);
 }
 
@@ -12802,6 +12802,14 @@ static void cdef_task(void *ctx, int fbr) {
   }
 }
 
+void cdef_frame(dec_t *d, uint16_t *dst[3]) {
+  cdef_job j;
+  j.d = d;
+  for (int p = 0; p < 3; p++)
+    j.dst[p] = dst[p];
+  pd_parallel_for((d->f.mi_rows + 15) / 16, 0, cdef_task, &j);
+}
+
 static void upscale_plane(const dec_t *d, int plane, const uint16_t *src,
                           size_t sst, uint16_t *dst, size_t dstr) {
   const fh_t *f = &d->f;
@@ -12825,15 +12833,6 @@ static void upscale_plane(const dec_t *d, int plane, const uint16_t *src,
   }
 }
 
-typedef struct {
-  const dec_t *d;
-  int plane;
-  const uint16_t *cur, *cdef;
-  uint16_t *dst;
-  size_t st;
-  int sty0, sty1, endx, endy;
-} lr_ctx;
-
 static inline int lr_src(const lr_ctx *c, int x, int y) {
   x = clip3(0, c->endx, x);
   y = clip3(0, c->endy, y);
@@ -12844,8 +12843,7 @@ static inline int lr_src(const lr_ctx *c, int x, int y) {
   return c->cdef[(size_t)y * c->st + (size_t)x];
 }
 
-static void lr_wiener(const lr_ctx *c, const lru_t *u, int x, int y, int w,
-                      int h) {
+void lr_wiener(const lr_ctx *c, const lru_t *u, int x, int y, int w, int h) {
   int bd = c->d->bd, r0 = bd == 12 ? 5 : 3, r1 = bd == 12 ? 9 : 11;
   int vf[7], hf[7];
   for (int p = 0; p < 2; p++) {
@@ -12877,8 +12875,8 @@ static void lr_wiener(const lr_ctx *c, const lru_t *u, int x, int y, int w,
     }
 }
 
-static void box_filter(const lr_ctx *c, int x, int y, int w, int h, int set,
-                       int pass, int32_t *F) {
+void box_filter(const lr_ctx *c, int x, int y, int w, int h, int set,
+                int pass, int32_t *F) {
   int r = Sgr_Params[set][pass * 2], eps = Sgr_Params[set][pass * 2 + 1];
   int bd = c->d->bd;
   static _Thread_local int32_t A[66][66], B[66][66];
@@ -12929,8 +12927,7 @@ static void box_filter(const lr_ctx *c, int x, int y, int w, int h, int set,
   }
 }
 
-static void lr_sgr(const lr_ctx *c, const lru_t *u, int x, int y, int w,
-                   int h) {
+void lr_sgr(const lr_ctx *c, const lru_t *u, int x, int y, int w, int h) {
   int set = u->sgr_set;
   static _Thread_local int32_t f0[64 * 64], f1[64 * 64];
   int r0 = Sgr_Params[set][0], r1 = Sgr_Params[set][2];

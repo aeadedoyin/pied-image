@@ -50,6 +50,19 @@
 #define dec_alloc pdav1_dec_alloc
 #define dec_free pdav1_dec_free
 #define postfilter pdav1_postfilter
+#define Sgr_Params pdav1_Sgr_Params
+#define Wiener_Taps_Mid pdav1_Wiener_Taps_Mid
+#define Wiener_Taps_Min pdav1_Wiener_Taps_Min
+#define Wiener_Taps_Max pdav1_Wiener_Taps_Max
+#define Wiener_Taps_K pdav1_Wiener_Taps_K
+#define Sgrproj_Xqd_Mid pdav1_Sgrproj_Xqd_Mid
+#define Sgrproj_Xqd_Min pdav1_Sgrproj_Xqd_Min
+#define Sgrproj_Xqd_Max pdav1_Sgrproj_Xqd_Max
+#define count_units pdav1_count_units
+#define lr_wiener pdav1_lr_wiener
+#define lr_sgr pdav1_lr_sgr
+#define box_filter pdav1_box_filter
+#define cdef_frame pdav1_cdef_frame
 
 #define ADST_FLIPADST 7
 #define BLOCK_INVALID 22
@@ -266,6 +279,17 @@ struct dec {
   int *terr;
 };
 
+/* one loop restoration stripe of a plane: rows outside sty0..sty1 come
+ * from cur (deblocked), rows inside from cdef */
+typedef struct {
+  const dec_t *d;
+  int plane;
+  const uint16_t *cur, *cdef;
+  uint16_t *dst;
+  size_t st;
+  int sty0, sty1, endx, endy;
+} lr_ctx;
+
 #define MI(a, r, c) (d->a[(size_t)(r) * (size_t)d->ms + (size_t)(c)])
 #define BW(bs) (4 * Num_4x4_Blocks_Wide[bs])
 #define BH(bs) (4 * Num_4x4_Blocks_High[bs])
@@ -302,6 +326,14 @@ extern const uint8_t Cdef_Pri_Taps[2][2];
 extern const uint8_t Cdef_Sec_Taps[2][2];
 extern const int8_t Cdef_Directions[8][2][2];
 extern const uint8_t row_kind[16];
+extern const uint8_t Sgr_Params[16][4];
+extern const int8_t Wiener_Taps_Mid[3];
+extern const int8_t Wiener_Taps_Min[3];
+extern const uint8_t Wiener_Taps_Max[3];
+extern const uint8_t Wiener_Taps_K[3];
+extern const int8_t Sgrproj_Xqd_Mid[2];
+extern const int8_t Sgrproj_Xqd_Min[2];
+extern const uint8_t Sgrproj_Xqd_Max[2];
 extern const uint8_t col_kind[16];
 
 void init_cdfs(cdf_t *c, int base_q);
@@ -319,5 +351,12 @@ void cdef_filter(const dec_t *d, uint16_t *dst, int plane, int r, int c,
 int dec_alloc(dec_t *d);
 void dec_free(dec_t *d);
 int postfilter(dec_t *d, uint16_t *out[3], size_t ost[3]);
+int count_units(int unit, int size);
+void lr_wiener(const lr_ctx *c, const lru_t *u, int x, int y, int w, int h);
+void lr_sgr(const lr_ctx *c, const lru_t *u, int x, int y, int w, int h);
+void box_filter(const lr_ctx *c, int x, int y, int w, int h, int set,
+                int pass, int32_t *F);
+/* CDEF of the deblocked planes into dst, which must start as their copy */
+void cdef_frame(dec_t *d, uint16_t *dst[3]);
 
 #endif

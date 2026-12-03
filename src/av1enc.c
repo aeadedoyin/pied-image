@@ -25,6 +25,7 @@ enum {
 static uint16_t g_bits[32769]; /* -log2(p / 32768) in 1/256 bit */
 static float g_adst4[16]; /* orthonormal basis, [x * 4 + k] */
 static uint8_t g_fwd1[16], g_fwd2[16];
+static uint16_t g_sgr_a2[256];
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 
 static void init_nets(void);
@@ -45,6 +46,10 @@ static void enc_tables(void) {
     g_fwd1[Tx_Type_Intra_Inv_Set1[i]] = (uint8_t)i;
   for (int i = 0; i < 5; i++)
     g_fwd2[Tx_Type_Intra_Inv_Set2[i]] = (uint8_t)i;
+  for (int z = 0; z < 256; z++)
+    g_sgr_a2[z] = (uint16_t)(z >= 255 ? 256
+                             : z == 0 ? 1
+                                      : ((z << 8) + (z / 2)) / (z + 1));
 }
 
 static inline int symcost(const uint16_t *cdf, int s, int n) {
@@ -321,6 +326,7 @@ typedef struct {
 typedef struct {
   int K, modes, deltas, txdepth, types, uvmodes, fi, minbs, cfl_refine;
   int cdef, lf, rect;
+  int lr, lr_sets, lr_sizes;
 } speed_t;
 
 typedef struct aenc aenc_t;
@@ -2722,15 +2728,748 @@ static void tile_reset(tenc_t *te, tile_t *t, uint8_t *buf) {
   t->cdf = E->d.cdf0;
 }
 
+/* the decoder's lr_src: rows past the stripe come from the deblocked frame */
+static inline int lr_px(const lr_ctx *c, int x, int y) {
+  x = clip3(0, c->endx, x);
+  y = clip3(0, c->endy, y);
+  if (y < c->sty0)
+    return c->cur[(size_t)imax(c->sty0 - 2, y) * c->st + (size_t)x];
+  if (y > c->sty1)
+    return c->cur[(size_t)imin(c->sty1 + 2, y) * c->st + (size_t)x];
+  return c->cdef[(size_t)y * c->st + (size_t)x];
+}
+
+typedef struct {
+  int64_t e[3]; /* SSE unfiltered, with the Wiener pick, with the SGR pick */
+  lru_t w, s;
+} lrst_t;
+
+typedef struct {
+  aenc_t *E;
+  int plane, us, rows, cols, nstripes, nsets;
+  const uint8_t *sets;
+  const uint16_t *cur, *cdef;
+  uint16_t *dst;
+  lrst_t *st;
+} lrjob_t;
+
+typedef struct {
+  lr_ctx c;
+  int x, y, w, h;
+} lrchunk_t;
+
+/* chunks are at most 64 wide; the filters reach 3 samples out */
+#define LR_PW 70
+#define SG_W 66
+
+typedef struct {
+  int32_t *Pall; /* the gathered window of every chunk of the unit */
+  int32_t T[LR_PW * LR_PW];
+  int32_t s[2][SG_W * SG_W], q[2][SG_W * SG_W]; /* radius 1 and 2 sums */
+  int32_t A[SG_W * SG_W], B[SG_W * SG_W];
+  int32_t hs[2][LR_PW * SG_W], hq[2][LR_PW * SG_W];
+  int32_t F[16][2][64 * 64];
+} lrbuf_t;
+
+/* the pieces of unit (ur, uc) the decoder filters, stripe by stripe */
+static int lr_chunks(const lrjob_t *j, int ur, int uc, lrchunk_t *o) {
+  const dec_t *d = &j->E->d;
+  int p = j->plane, ssx = p ? d->ssx : 0, ssy = p ? d->ssy : 0, n = 0;
+  lr_ctx c;
+  c.d = d;
+  c.plane = p;
+  c.cur = j->cur;
+  c.cdef = j->cdef;
+  c.dst = j->dst;
+  c.st = (size_t)d->stride[p];
+  c.endx = rnd2(d->f.upw, ssx) - 1;
+  c.endy = rnd2(d->f.h, ssy) - 1;
+  int x0 = uc * j->us;
+  int x1 = uc == j->cols - 1 ? c.endx : imin(c.endx, x0 + j->us - 1);
+  for (int sn = 0; sn < j->nstripes; sn++) {
+    c.sty0 = (-8 + sn * 64) >> ssy;
+    c.sty1 = c.sty0 + (64 >> ssy) - 1;
+    int y0 = imax(0, c.sty0), y1 = imin(c.endy, c.sty1);
+    int lumay = imax(0, sn * 64 - 8);
+    if (y0 > y1 || imin(j->rows - 1, ((lumay + 8) >> ssy) / j->us) != ur)
+      continue;
+    for (int x = x0; x <= x1; x += 64) {
+      o[n].c = c;
+      o[n].x = x;
+      o[n].y = y0;
+      o[n].w = imin(64, x1 - x + 1);
+      o[n].h = y1 - y0 + 1;
+      n++;
+    }
+  }
+  return n;
+}
+
+static void lr_gather(const lrchunk_t *k, int32_t *P) {
+  for (int i = -3; i < k->h + 3; i++)
+    for (int jx = -3; jx < k->w + 3; jx++)
+      P[(i + 3) * LR_PW + jx + 3] = lr_px(&k->c, k->x + jx, k->y + i);
+}
+
+static int64_t lr_sse(const aenc_t *E, int p, const lrchunk_t *k,
+                      const uint16_t *a) {
+  int64_t s = 0;
+  size_t st = (size_t)E->d.stride[p];
+  for (int i = 0; i < k->h; i++) {
+    size_t o = (size_t)(k->y + i) * st + (size_t)k->x;
+    for (int jx = 0; jx < k->w; jx++) {
+      int e = E->src[p][o + (size_t)jx] - a[o + (size_t)jx];
+      s += e * e;
+    }
+  }
+  return s;
+}
+
+static int64_t rdiv(__int128 n, __int128 d) {
+  __int128 q = n >= 0 ? (2 * n + d) / (2 * d) : -((-2 * n + d) / (2 * d));
+  return (int64_t)q;
+}
+
+/* solves A x = b over the unknowns k0..2, rounded; 0 when singular */
+static int solve3(int64_t A[3][3], const int64_t b[3], int k0, int64_t *x) {
+  int64_t m = 1;
+  for (int r = k0; r < 3; r++) {
+    for (int c = k0; c < 3; c++) {
+      int64_t v = A[r][c] < 0 ? -A[r][c] : A[r][c];
+      m = v > m ? v : m;
+    }
+    int64_t v = b[r] < 0 ? -b[r] : b[r];
+    m = v > m ? v : m;
+  }
+  int sh = 0;
+  while ((m >> sh) >= ((int64_t)1 << 40))
+    sh++;
+  __int128 a[3][3], v[3];
+  for (int r = 0; r < 3; r++) {
+    v[r] = b[r] >> sh;
+    for (int c = 0; c < 3; c++)
+      a[r][c] = A[r][c] >> sh;
+  }
+  if (k0 == 2) {
+    if (a[2][2] <= 0)
+      return 0;
+    x[2] = rdiv(v[2], a[2][2]);
+    return 1;
+  }
+  if (k0 == 1) {
+    __int128 det = a[1][1] * a[2][2] - a[1][2] * a[2][1];
+    if (det <= 0)
+      return 0;
+    x[1] = rdiv(v[1] * a[2][2] - a[1][2] * v[2], det);
+    x[2] = rdiv(a[1][1] * v[2] - v[1] * a[2][1], det);
+    return 1;
+  }
+  __int128 det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
+                 a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+                 a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+  if (det <= 0)
+    return 0;
+  for (int k = 0; k < 3; k++) {
+    __int128 m3[3][3];
+    for (int r = 0; r < 3; r++)
+      for (int c = 0; c < 3; c++)
+        m3[r][c] = c == k ? v[r] : a[r][c];
+    __int128 dk = m3[0][0] * (m3[1][1] * m3[2][2] - m3[1][2] * m3[2][1]) -
+                  m3[0][1] * (m3[1][0] * m3[2][2] - m3[1][2] * m3[2][0]) +
+                  m3[0][2] * (m3[1][0] * m3[2][1] - m3[1][1] * m3[2][0]);
+    x[k] = rdiv(dk, det);
+  }
+  return 1;
+}
+
+/* Wiener taps by alternating least squares: the vertical taps for fixed
+ * horizontal ones, then the other way round */
+static void wiener_search(const lrjob_t *j, const lrchunk_t *ch, int nch,
+                          lrbuf_t *g, lrst_t *o) {
+  const aenc_t *E = j->E;
+  int p = j->plane, k0 = p > 0, sh = E->d.bd - 8;
+  size_t st = (size_t)E->d.stride[p];
+  int f[2][7] = {{0, 0, 0, 128, 0, 0, 0}, {0, 0, 0, 128, 0, 0, 0}};
+  for (int it = 0; it < 4; it++) {
+    int pass = !(it & 1);
+    int64_t A[3][3] = {{0}}, b[3] = {0};
+    const int *h = f[pass ? 1 : 0];
+    int sx = pass ? 1 : LR_PW, sy = pass ? LR_PW : 1;
+    for (int q = 0; q < nch; q++) {
+      const lrchunk_t *k = &ch[q];
+      const int32_t *P = g->Pall + (size_t)q * LR_PW * LR_PW;
+      int32_t *T = g->T;
+      int ty = pass ? k->h + 6 : k->h, tx = pass ? k->w : k->w + 6;
+      for (int y = 0; y < ty; y++)
+        for (int x = 0; x < tx; x++) {
+          const int32_t *v = P + y * LR_PW + x;
+          T[y * LR_PW + x] = h[3] * v[3 * sx] + h[0] * (v[0] + v[6 * sx]) +
+                             h[1] * (v[sx] + v[5 * sx]) +
+                             h[2] * (v[2 * sx] + v[4 * sx]);
+        }
+      for (int i = 0; i < k->h; i++)
+        for (int jx = 0; jx < k->w; jx++) {
+          const int32_t *w0 = T + i * LR_PW + jx;
+          int64_t R[7];
+          for (int r = 0; r < 7; r++)
+            R[r] = w0[r * sy];
+          int sv = E->src[p][(size_t)(k->y + i) * st + (size_t)(k->x + jx)];
+          int64_t tv = ((int64_t)sv * 16384 - 128 * R[3]) >> sh, F[3];
+          for (int t = 0; t < 3; t++)
+            F[t] = (R[t] + R[6 - t] - 2 * R[3]) >> sh;
+          for (int r = k0; r < 3; r++) {
+            b[r] += F[r] * tv;
+            for (int c = k0; c <= r; c++)
+              A[r][c] += F[r] * F[c];
+          }
+        }
+    }
+    for (int r = k0; r < 3; r++)
+      for (int c = r + 1; c < 3; c++)
+        A[r][c] = A[c][r];
+    int64_t x[3] = {0, 0, 0};
+    if (!solve3(A, b, k0, x))
+      continue;
+    int tap = pass ? 0 : 1, sum = 0;
+    for (int t = 0; t < 3; t++) {
+      int64_t v = t < k0 ? 0 : x[t];
+      v = v < Wiener_Taps_Min[t] ? Wiener_Taps_Min[t]
+          : v > Wiener_Taps_Max[t] ? Wiener_Taps_Max[t]
+                                   : v;
+      f[tap][t] = f[tap][6 - t] = (int)v;
+      sum += (int)v;
+    }
+    f[tap][3] = 128 - 2 * sum;
+  }
+  lru_t *u = &o->w;
+  u->type = RESTORE_WIENER;
+  for (int pass = 0; pass < 2; pass++)
+    for (int t = 0; t < 3; t++)
+      u->wiener[pass][t] = f[pass][t];
+  int64_t e = 0;
+  for (int q = 0; q < nch; q++) {
+    lr_wiener(&ch[q].c, u, ch[q].x, ch[q].y, ch[q].w, ch[q].h);
+    e += lr_sse(E, p, &ch[q], j->dst);
+  }
+  o->e[1] = e;
+}
+
+/* box sums of radius 1 and 2 around every position box_filter visits */
+static void sgr_sums(lrbuf_t *g, const int32_t *P, int w, int h) {
+  static const int R = SG_W;
+  int32_t (*hs)[LR_PW * SG_W] = g->hs, (*hq)[LR_PW * SG_W] = g->hq;
+  for (int r = 0; r < h + 6; r++)
+    for (int j = -1; j <= w; j++) {
+      const int32_t *p = P + r * LR_PW + j + 3;
+      int32_t s1 = p[-1] + p[0] + p[1];
+      int32_t q1 = p[-1] * p[-1] + p[0] * p[0] + p[1] * p[1];
+      hs[0][r * R + j + 1] = s1;
+      hq[0][r * R + j + 1] = q1;
+      hs[1][r * R + j + 1] = s1 + p[-2] + p[2];
+      hq[1][r * R + j + 1] = q1 + p[-2] * p[-2] + p[2] * p[2];
+    }
+  for (int k = 0; k < 2; k++)
+    for (int i = -1; i <= h; i++)
+      for (int j = 0; j < w + 2; j++) {
+        int32_t s = 0, q = 0;
+        for (int dy = -k - 1; dy <= k + 1; dy++) {
+          s += hs[k][(i + 3 + dy) * R + j];
+          q += hq[k][(i + 3 + dy) * R + j];
+        }
+        g->s[k][(i + 1) * R + j] = s;
+        g->q[k][(i + 1) * R + j] = q;
+      }
+}
+
+/* box_filter's output for one pass, from the shared sums */
+static void sgr_pass(lrbuf_t *g, const lrchunk_t *k, int bd, int set,
+                     int pass, int32_t *F) {
+  static const int R = SG_W;
+  int r = Sgr_Params[set][pass * 2], eps = Sgr_Params[set][pass * 2 + 1];
+  int n = (2 * r + 1) * (2 * r + 1), n2e = n * n * eps;
+  int s = ((1 << 20) + n2e / 2) / n2e, one_n = ((1 << 12) + n / 2) / n;
+  const int32_t *S = g->s[r - 1], *Q = g->q[r - 1];
+  int w = k->w, h = k->h;
+  for (int i = 0; i < h + 2; i++) {
+    if (pass == 0 && !((k->y + i - 1) & 1))
+      continue;
+    for (int j = 0; j < w + 2; j++) {
+      int idx = i * R + j, b = S[idx];
+      int a = rnd2(Q[idx], 2 * (bd - 8)), dd = rnd2(b, bd - 8);
+      int pp = imax(0, a * n - dd * dd);
+      int z = (int)rnd2l((int64_t)pp * s, 20);
+      int a2 = g_sgr_a2[imin(z, 255)];
+      g->A[idx] = a2;
+      g->B[idx] = (int32_t)rnd2l((int64_t)((1 << 8) - a2) * b * one_n, 12);
+    }
+  }
+  const uint16_t *cd = k->c.cdef;
+  size_t st = k->c.st;
+  for (int i = 0; i < h; i++) {
+    int odd = (k->y + i) & 1, sh = (pass == 0 && odd) ? 4 : 5;
+    for (int j = 0; j < w; j++) {
+      const int32_t *A = g->A + (i + 1) * R + j + 1;
+      const int32_t *B = g->B + (i + 1) * R + j + 1;
+      int a, b;
+      if (pass == 0 && odd) {
+        a = 6 * A[0] + 5 * (A[-1] + A[1]);
+        b = 6 * B[0] + 5 * (B[-1] + B[1]);
+      } else if (pass == 0) {
+        a = 6 * (A[-R] + A[R]) + 5 * (A[-R - 1] + A[-R + 1] + A[R - 1] +
+                                      A[R + 1]);
+        b = 6 * (B[-R] + B[R]) + 5 * (B[-R - 1] + B[-R + 1] + B[R - 1] +
+                                      B[R + 1]);
+      } else {
+        a = 4 * (A[0] + A[-1] + A[1] + A[-R] + A[R]) +
+            3 * (A[-R - 1] + A[-R + 1] + A[R - 1] + A[R + 1]);
+        b = 4 * (B[0] + B[-1] + B[1] + B[-R] + B[R]) +
+            3 * (B[-R - 1] + B[-R + 1] + B[R - 1] + B[R + 1]);
+      }
+      int v = a * cd[(size_t)(k->y + i) * st + (size_t)(k->x + j)] + b;
+      F[i * 64 + j] = rnd2(v, 8 + sh - 4);
+    }
+  }
+}
+
+/* self-guided weights by least squares per set; the set with the lowest
+ * modelled error is then filtered exactly */
+static void sgr_search(const lrjob_t *j, const lrchunk_t *ch, int nch,
+                       lrbuf_t *g, lrst_t *o) {
+  const aenc_t *E = j->E;
+  int p = j->plane, bd = E->d.bd, sh = bd - 8;
+  size_t st = (size_t)E->d.stride[p];
+  int64_t S[16][6];
+  memset(S, 0, sizeof(S));
+  for (int q = 0; q < nch; q++) {
+    const lrchunk_t *k = &ch[q];
+    sgr_sums(g, g->Pall + (size_t)q * LR_PW * LR_PW, k->w, k->h);
+    for (int si = 0; si < j->nsets; si++) {
+      int set = j->sets[si];
+      for (int pass = 0; pass < 2; pass++)
+        if (Sgr_Params[set][pass * 2])
+          sgr_pass(g, k, bd, set, pass, g->F[si][pass]);
+    }
+    for (int i = 0; i < k->h; i++)
+      for (int jx = 0; jx < k->w; jx++) {
+        size_t o2 = (size_t)(k->y + i) * st + (size_t)(k->x + jx);
+        int c = k->c.cdef[o2], u = c << 4;
+        int64_t t = ((int64_t)(E->src[p][o2] - c) * 2048) >> sh;
+        for (int si = 0; si < j->nsets; si++) {
+          int set = j->sets[si];
+          int64_t d0 = Sgr_Params[set][0]
+                           ? (g->F[si][0][i * 64 + jx] - u) >> sh
+                           : 0;
+          int64_t d1 = Sgr_Params[set][2]
+                           ? (g->F[si][1][i * 64 + jx] - u) >> sh
+                           : 0;
+          int64_t *s = S[si];
+          s[0] += d0 * d0;
+          s[1] += d0 * d1;
+          s[2] += d1 * d1;
+          s[3] += d0 * t;
+          s[4] += d1 * t;
+          s[5] += t * t;
+        }
+      }
+  }
+  int64_t best = JMAX;
+  for (int si = 0; si < j->nsets; si++) {
+    int set = j->sets[si], r0 = Sgr_Params[set][0], r1 = Sgr_Params[set][2];
+    int64_t *s = S[si], w0 = 0, w2 = 0;
+    if (r0 && r1) {
+      __int128 det = (__int128)s[0] * s[2] - (__int128)s[1] * s[1];
+      if (det > 0) {
+        w0 = rdiv((__int128)s[3] * s[2] - (__int128)s[1] * s[4], det);
+        w2 = rdiv((__int128)s[0] * s[4] - (__int128)s[1] * s[3], det);
+      }
+    } else if (r0 && s[0] > 0) {
+      w0 = rdiv(s[3], s[0]);
+    } else if (r1 && s[2] > 0) {
+      w2 = rdiv(s[4], s[2]);
+    }
+    int x0 = r0 ? clip3(Sgrproj_Xqd_Min[0], Sgrproj_Xqd_Max[0],
+                        (int)imax(-1000, imin(1000, (int)w0)))
+                : 0;
+    int x1 = r1 ? 128 - x0 - (int)imax(-1000, imin(1000, (int)w2))
+                : 128 - x0;
+    x1 = clip3(Sgrproj_Xqd_Min[1], Sgrproj_Xqd_Max[1], x1);
+    int64_t a = x0, c = 128 - x0 - x1;
+    int64_t e = s[5] - 2 * (a * s[3] + c * s[4]) + a * a * s[0] +
+                2 * a * c * s[1] + c * c * s[2];
+    if (e < best) {
+      best = e;
+      o->s.type = RESTORE_SGRPROJ;
+      o->s.sgr_set = set;
+      o->s.sgr[0] = x0;
+      o->s.sgr[1] = x1;
+    }
+  }
+  int64_t e = 0;
+  for (int q = 0; q < nch; q++) {
+    lr_sgr(&ch[q].c, &o->s, ch[q].x, ch[q].y, ch[q].w, ch[q].h);
+    e += lr_sse(E, p, &ch[q], j->dst);
+  }
+  o->e[2] = e;
+}
+
+static void lr_row(void *ctx, int ur) {
+  lrjob_t *j = (lrjob_t *)ctx;
+  lrbuf_t *g = (lrbuf_t *)malloc(sizeof(lrbuf_t));
+  lrchunk_t *ch = (lrchunk_t *)malloc(sizeof(lrchunk_t) * 64);
+  int32_t *Pall = (int32_t *)malloc(sizeof(int32_t) * 64 * LR_PW * LR_PW);
+  if (!g || !ch || !Pall) {
+    free(g);
+    free(ch);
+    free(Pall);
+    for (int uc = 0; uc < j->cols; uc++) {
+      lrst_t *o = &j->st[ur * j->cols + uc];
+      o->e[0] = 0;
+      o->e[1] = o->e[2] = JMAX;
+    }
+    return;
+  }
+  for (int uc = 0; uc < j->cols; uc++) {
+    lrst_t *o = &j->st[ur * j->cols + uc];
+    int n = lr_chunks(j, ur, uc, ch);
+    g->Pall = Pall;
+    o->e[0] = 0;
+    for (int q = 0; q < n; q++) {
+      o->e[0] += lr_sse(j->E, j->plane, &ch[q], j->cdef);
+      lr_gather(&ch[q], Pall + (size_t)q * LR_PW * LR_PW);
+    }
+    wiener_search(j, ch, n, g, o);
+    o->e[2] = JMAX;
+    if (j->nsets)
+      sgr_search(j, ch, n, g, o);
+  }
+  free(g);
+  free(ch);
+  free(Pall);
+}
+
+static int recenter(int r, int x) {
+  if (x > 2 * r)
+    return x;
+  if (x >= r)
+    return (x - r) << 1;
+  return ((r - x) << 1) - 1;
+}
+
+/* the value decode_signed_subexp_with_ref reads to rebuild x from ref r */
+static int subexp_val(int low, int high, int r, int x) {
+  int mx = high - low;
+  r -= low;
+  x -= low;
+  if ((r << 1) <= mx)
+    return recenter(r, x);
+  return recenter(mx - 1 - r, mx - 1 - x);
+}
+
+static int ns_bits(int n, int v) {
+  int w = flog2((uint32_t)n) + 1, m = (1 << w) - n;
+  return v < m ? w - 1 : w;
+}
+
+static int subexp_bits(int num, int k, int v) {
+  int i = 0, mk = 0, bits = 0;
+  for (;;) {
+    int b2 = i ? k + i - 1 : k, a = 1 << b2;
+    if (num <= mk + 3 * a)
+      return bits + ns_bits(num - mk, v - mk);
+    bits++;
+    if (v < mk + a)
+      return bits + b2;
+    i++;
+    mk += a;
+  }
+}
+
+static void w_subexp(tenc_t *te, int num, int k, int v) {
+  int i = 0, mk = 0;
+  for (;;) {
+    int b2 = i ? k + i - 1 : k, a = 1 << b2;
+    if (num <= mk + 3 * a) {
+      int n = num - mk, x = v - mk;
+      int w = flog2((uint32_t)n) + 1, m = (1 << w) - n;
+      if (x < m) {
+        wlit(te, x, w - 1);
+      } else {
+        wlit(te, m + ((x - m) >> 1), w - 1);
+        wbit(te, (x - m) & 1);
+      }
+      return;
+    }
+    int more = v >= mk + a;
+    wbit(te, more);
+    if (!more) {
+      wlit(te, v - mk, b2);
+      return;
+    }
+    i++;
+    mk += a;
+  }
+}
+
+typedef struct {
+  int w[2][3], s[2];
+} lrref_t;
+
+static void lrref_init(lrref_t *r) {
+  for (int pass = 0; pass < 2; pass++) {
+    r->s[pass] = Sgrproj_Xqd_Mid[pass];
+    for (int i = 0; i < 3; i++)
+      r->w[pass][i] = Wiener_Taps_Mid[i];
+  }
+}
+
+/* literal bits of a unit's filter parameters; updates the references */
+static int lr_param_bits(const lru_t *u, int plane, lrref_t *r, tenc_t *te) {
+  int bits = 0;
+  if (u->type == RESTORE_WIENER) {
+    for (int pass = 0; pass < 2; pass++)
+      for (int i = plane ? 1 : 0; i < 3; i++) {
+        int lo = Wiener_Taps_Min[i], hi = Wiener_Taps_Max[i] + 1;
+        int v = subexp_val(lo, hi, r->w[pass][i], u->wiener[pass][i]);
+        bits += subexp_bits(hi - lo, Wiener_Taps_K[i], v);
+        if (te)
+          w_subexp(te, hi - lo, Wiener_Taps_K[i], v);
+        r->w[pass][i] = u->wiener[pass][i];
+      }
+  } else if (u->type == RESTORE_SGRPROJ) {
+    bits += 4;
+    if (te)
+      wlit(te, u->sgr_set, 4);
+    for (int i = 0; i < 2; i++) {
+      int lo = Sgrproj_Xqd_Min[i], hi = Sgrproj_Xqd_Max[i] + 1;
+      if (Sgr_Params[u->sgr_set][i * 2]) {
+        int v = subexp_val(lo, hi, r->s[i], u->sgr[i]);
+        bits += subexp_bits(hi - lo, 4, v);
+        if (te)
+          w_subexp(te, hi - lo, 4, v);
+      }
+      r->s[i] = u->sgr[i];
+    }
+  }
+  return bits;
+}
+
+static void cdf_upd(uint16_t *cdf, int s, int n) {
+  int c = cdf[n];
+  int rate = 3 + (c > 15) + (c > 31) + (n > 3 ? 2 : 1);
+  for (int i = 0; i < n - 1; i++) {
+    if (i >= s)
+      cdf[i] = (uint16_t)(cdf[i] + ((32768 - cdf[i]) >> rate));
+    else
+      cdf[i] = (uint16_t)(cdf[i] - (cdf[i] >> rate));
+  }
+  cdf[n] = (uint16_t)(c + (c < 32));
+}
+
+/* the restoration units whose top-left lies in the superblock at (r, c) */
+static void lr_sb_units(const dec_t *d, int p, int r, int c, int *ur0,
+                        int *ur1, int *uc0, int *uc1) {
+  int ssx = p ? d->ssx : 0, ssy = p ? d->ssy : 0, us = d->f.lr_size[p];
+  *ur0 = (r * (4 >> ssy) + us - 1) / us;
+  *ur1 = imin(d->lr_rows[p], ((r + 16) * (4 >> ssy) + us - 1) / us);
+  *uc0 = (c * (4 >> ssx) + us - 1) / us;
+  *uc1 = imin(d->lr_cols[p], ((c + 16) * (4 >> ssx) + us - 1) / us);
+}
+
+/* RD cost of the plane with frame type T, choosing each unit greedily in
+ * bitstream order; with apply, stores the choices in d->lr */
+static int64_t lr_sim(aenc_t *E, int p, int T, const lrst_t *st, int apply) {
+  dec_t *d = &E->d;
+  fh_t *f = &d->f;
+  int64_t tot = 0;
+  for (int tr = 0; tr < f->trows; tr++)
+    for (int tc = 0; tc < f->tcols; tc++) {
+      uint16_t wien[3], sgr[3], rtype[4];
+      memcpy(wien, d->cdf0.wien, sizeof(wien));
+      memcpy(sgr, d->cdf0.sgr, sizeof(sgr));
+      memcpy(rtype, d->cdf0.rtype, sizeof(rtype));
+      lrref_t ref;
+      lrref_init(&ref);
+      for (int r = f->rstart[tr]; r < f->rstart[tr + 1]; r += 16)
+        for (int c = f->cstart[tc]; c < f->cstart[tc + 1]; c += 16) {
+          int ur0, ur1, uc0, uc1;
+          lr_sb_units(d, p, r, c, &ur0, &ur1, &uc0, &uc1);
+          for (int ur = ur0; ur < ur1; ur++)
+            for (int uc = uc0; uc < uc1; uc++) {
+              const lrst_t *o = &st[ur * d->lr_cols[p] + uc];
+              int64_t bj = JMAX;
+              int bt = 0;
+              for (int ty = 0; ty < 3; ty++) {
+                if (ty && T != 3 && ty != T)
+                  continue;
+                if (o->e[ty] == JMAX)
+                  continue;
+                int R;
+                if (T == 3)
+                  R = symcost(rtype, ty, 3);
+                else
+                  R = symcost(T == RESTORE_WIENER ? wien : sgr, ty != 0, 2);
+                lrref_t tmp = ref;
+                const lru_t *u = ty == 1 ? &o->w : &o->s;
+                if (ty)
+                  R += 256 * lr_param_bits(u, p, &tmp, NULL);
+                int64_t j = o->e[ty] * 64 + ((E->lam * R) >> 8);
+                if (j < bj) {
+                  bj = j;
+                  bt = ty;
+                }
+              }
+              tot += bj;
+              if (T == 3)
+                cdf_upd(rtype, bt, 3);
+              else
+                cdf_upd(T == RESTORE_WIENER ? wien : sgr, bt != 0, 2);
+              lru_t none;
+              memset(&none, 0, sizeof(none));
+              const lru_t *u = bt == 1 ? &o->w : bt == 2 ? &o->s : &none;
+              lr_param_bits(u, p, &ref, NULL);
+              if (apply)
+                d->lr[p][ur * d->lr_cols[p] + uc] = *u;
+            }
+        }
+    }
+  return tot;
+}
+
+static void w_lr(tenc_t *te, int r, int c) {
+  tile_t *t = te->wt;
+  dec_t *d = t->d;
+  for (int p = 0; p < d->np; p++) {
+    int T = d->f.lr_type[p];
+    if (!T)
+      continue;
+    lrref_t ref;
+    memcpy(ref.w, t->ref_wiener[p], sizeof(ref.w));
+    memcpy(ref.s, t->ref_sgr[p], sizeof(ref.s));
+    int ur0, ur1, uc0, uc1;
+    lr_sb_units(d, p, r, c, &ur0, &ur1, &uc0, &uc1);
+    for (int ur = ur0; ur < ur1; ur++)
+      for (int uc = uc0; uc < uc1; uc++) {
+        const lru_t *u = &d->lr[p][ur * d->lr_cols[p] + uc];
+        if (T == 3)
+          wsym(te, t->cdf.rtype, u->type, 3);
+        else
+          wsym(te, T == RESTORE_WIENER ? t->cdf.wien : t->cdf.sgr,
+               u->type != 0, 2);
+        lr_param_bits(u, p, &ref, te);
+      }
+    memcpy(t->ref_wiener[p], ref.w, sizeof(ref.w));
+    memcpy(t->ref_sgr[p], ref.s, sizeof(ref.s));
+  }
+}
+
+/* searches plane p with unit size us and returns its RD cost; with apply,
+ * also signals the choices */
+static int64_t lr_plane(aenc_t *E, int p, int us, const uint16_t *cdef,
+                        uint16_t *dst, int apply) {
+  static const uint8_t sets[16] = {0, 9, 6, 3, 7,  1,  8,  4,
+                                   2, 5, 10, 11, 12, 13, 14, 15};
+  dec_t *d = &E->d;
+  fh_t *f = &d->f;
+  int ssx = p ? d->ssx : 0, ssy = p ? d->ssy : 0;
+  f->lr_size[p] = us;
+  d->lr_rows[p] = count_units(us, rnd2(f->h, ssy));
+  d->lr_cols[p] = count_units(us, rnd2(f->upw, ssx));
+  size_t nu = (size_t)d->lr_rows[p] * (size_t)d->lr_cols[p];
+  lrst_t *st = (lrst_t *)calloc(nu, sizeof(lrst_t));
+  if (apply && st)
+    d->lr[p] = (lru_t *)calloc(nu, sizeof(lru_t));
+  if (!st || (apply && !d->lr[p])) {
+    free(st);
+    return JMAX;
+  }
+  lrjob_t j;
+  j.E = E;
+  j.plane = p;
+  j.us = us;
+  j.rows = d->lr_rows[p];
+  j.cols = d->lr_cols[p];
+  j.nstripes = (f->h + 8 + 63) / 64;
+  j.sets = sets;
+  j.nsets = E->sp.lr_sets;
+  j.cur = d->pl[p];
+  j.cdef = cdef;
+  j.dst = dst;
+  j.st = st;
+  pd_parallel_for(j.rows, E->threads, lr_row, &j);
+  int64_t bj = 0;
+  for (size_t i = 0; i < nu; i++)
+    bj += st[i].e[0] * 64;
+  int bt = 0;
+  for (int T = 1; T <= 3; T++) {
+    int64_t jt = lr_sim(E, p, T, st, 0);
+    if (jt < bj) {
+      bj = jt;
+      bt = T;
+    }
+  }
+  if (apply) {
+    f->lr_type[p] = bt;
+    if (bt) {
+      lr_sim(E, p, bt, st, 1);
+      f->uses_lr = 1;
+    }
+  }
+  free(st);
+  return bj;
+}
+
+/* 128 px units by default; the top effort also tries 64 and 256 */
+static void lr_search(aenc_t *E) {
+  dec_t *d = &E->d;
+  uint16_t *cdef[3] = {NULL, NULL, NULL};
+  uint16_t *dst = (uint16_t *)malloc((size_t)d->pw[0] * (size_t)d->ph[0] * 2);
+  for (int p = 0; p < d->np; p++) {
+    size_t n = (size_t)d->pw[p] * (size_t)d->ph[p];
+    cdef[p] = (uint16_t *)malloc(n * 2);
+    if (cdef[p])
+      memcpy(cdef[p], d->pl[p], n * 2);
+  }
+  if (dst && cdef[0] && (d->np == 1 || (cdef[1] && cdef[2]))) {
+    cdef_frame(d, cdef);
+    int us = 128;
+    if (E->sp.lr_sizes) {
+      int64_t bj = JMAX;
+      for (int k = 64; k <= 256; k *= 2) {
+        int64_t jk = 0;
+        for (int p = 0; p < d->np && jk < JMAX; p++) {
+          int64_t jp = lr_plane(E, p, k, cdef[p], dst, 0);
+          jk = jp == JMAX ? JMAX : jk + jp;
+        }
+        if (jk < bj) {
+          bj = jk;
+          us = k;
+        }
+      }
+    }
+    for (int p = 0; p < d->np; p++)
+      lr_plane(E, p, us, cdef[p], dst, 1);
+  }
+  free(dst);
+  for (int p = 0; p < 3; p++)
+    free(cdef[p]);
+}
+
 static void write_tile(tenc_t *te) {
   tile_t *t = te->wt;
   tile_reset(te, t, te->ctxbuf[1]);
   te->lpos = 0;
+  lrref_t ref;
+  lrref_init(&ref);
+  for (int p = 0; p < 3; p++) {
+    memcpy(t->ref_wiener[p], ref.w, sizeof(ref.w));
+    memcpy(t->ref_sgr[p], ref.s, sizeof(ref.s));
+  }
   for (int r = t->r0; r < t->r1; r += 16) {
     memset(t->llvl, 0, sizeof(t->llvl));
     memset(t->ldc, 0, sizeof(t->ldc));
     for (int c = t->c0; c < t->c1; c += 16) {
       te->cdef_done = 0;
+      w_lr(te, r, c);
       w_part(te, r, c, BLOCK_64X64);
     }
   }
@@ -3167,7 +3906,7 @@ static int write_seq(aenc_t *E, pd_buf *out) {
   bw_put(&b, 1, 1);
   bw_put(&b, 0, 1);
   bw_put(&b, (uint32_t)E->d.s.cdef, 1);
-  bw_put(&b, 0, 1);
+  bw_put(&b, (uint32_t)E->d.s.lr, 1);
   bw_put(&b, (uint32_t)(E->d.bd > 8), 1);
   if (E->profile == 2 && E->d.bd > 8)
     bw_put(&b, (uint32_t)(E->d.bd == 12), 1);
@@ -3264,6 +4003,19 @@ static void write_fh(aenc_t *E, bw_t *b) {
         }
       }
     }
+    if (d->s.lr) {
+      static const uint8_t code[4] = {0, 2, 3, 1};
+      for (int p = 0; p < d->np; p++)
+        bw_put(b, code[f->lr_type[p]], 2);
+      if (f->uses_lr) {
+        int sh = f->lr_size[0] == 64 ? 0 : f->lr_size[0] == 128 ? 1 : 2;
+        bw_put(b, sh > 0, 1);
+        if (sh)
+          bw_put(b, sh > 1, 1);
+        if (d->ssx && d->ssy && d->np > 1 && (f->lr_type[1] || f->lr_type[2]))
+          bw_put(b, f->lr_size[1] < f->lr_size[0], 1);
+      }
+    }
     bw_put(b, (uint32_t)f->tx_select, 1);
   }
   bw_put(b, (uint32_t)f->reduced_tx, 1);
@@ -3334,6 +4086,9 @@ static void pick_speed(aenc_t *E) {
   s->rect = e >= 8;
   s->cdef = e == 0 ? -1 : e <= 3 ? 0 : e <= 7 ? 1 : 2;
   s->lf = e >= 1;
+  s->lr = e >= 4;
+  s->lr_sets = e <= 6 ? 0 : e == 7 ? 4 : e == 8 ? 8 : 16;
+  s->lr_sizes = e >= 9;
 }
 
 static int quality_qindex(int q) {
@@ -3549,6 +4304,7 @@ int pd_av1_encode(const pd_av1_enc_cfg *cfg, const uint16_t *const plane[3],
   s->filter_intra = E->sp.fi;
   s->edge_filter = 1;
   s->cdef = !E->lossless;
+  s->lr = E->sp.lr && !E->lossless;
   s->bd = bd;
   s->mono = E->np == 1;
   s->ssx = E->ssx;
@@ -3641,6 +4397,8 @@ int pd_av1_encode(const pd_av1_enc_cfg *cfg, const uint16_t *const plane[3],
     }
     if (E->sp.cdef >= 0)
       cdef_search(E);
+    if (d->s.lr)
+      lr_search(E);
   }
   for (int i = 0; i < E->ntiles; i++)
     E->te[i].ec = NULL;
