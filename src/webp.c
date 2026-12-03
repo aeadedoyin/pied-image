@@ -5785,10 +5785,15 @@ static void venc_segments(venc *E, int quality) {
     for (int i = 0; i < n; i++) E->mb[i].seg = 0;
   E->nseg = nseg;
   float lo = ctr[0], hi = ctr[nseg - 1];
+  double mean = 0;
+  for (int i = 0; i < n && nseg > 1; i++) mean += act[i];
+  mean /= n;
   for (int k = 0; k < nseg; k++) {
     double alpha = 0;
+    /* typical blocks keep the base q: alpha is centred on the mean */
     if (nseg > 1 && hi > lo)
-      alpha = 127.0 * (1.0 - 2.0 * (ctr[k] - lo) / (hi - lo));
+      alpha = -255.0 * (ctr[k] - mean) / (hi - lo);
+    alpha = alpha < -127 ? -127 : alpha > 127 ? 127 : alpha;
     double expn = 1.0 - 0.9 * 0.5 / 128.0 * alpha;
     double c = pd_pow(cbase, expn);
     venc_setq(&E->q[k], (int)(127.0 * (1.0 - c)));
