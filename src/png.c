@@ -409,34 +409,91 @@ static int pal_cmp_lum(const void *a, const void *b) {
   return x->c < y->c ? -1 : x->c > y->c;
 }
 
-/* chain colors that sit next to each other so filtered indices stay small */
-static void adjacency_order(const pd_image *img, const cmap *m, palent *e,
-                            int n) {
-  uint32_t *co = (uint32_t *)calloc((size_t)n * n, sizeof(uint32_t));
-  int16_t *row = (int16_t *)malloc(sizeof(int16_t) * 2 * img->width);
-  if (!co || !row) {
-    free(co);
-    free(row);
-    return;
+enum {
+  PAL_FREQ, PAL_LUM, PAL_EZENT, PAL_EZENG, PAL_BATT, PAL_MZENG, PAL_EZENG_BG,
+  PAL_N
+};
+
+typedef struct {
+  int n, bg, top, have_ez, ent_dist;
+  palent e[256];
+  uint32_t *co, *dc;
+  int ez[256];
+} palstats;
+
+static int cmp_u64(const void *a, const void *b) {
+  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+  return x < y ? -1 : x > y;
+}
+
+static int pal_stats(const pd_image *img, const pd_image_info *info,
+                     int adj, palstats *st) {
+  cmap m;
+  cmap_init(&m);
+  int n = info->ncolors;
+  st->n = n;
+  st->bg = st->top = st->have_ez = 0;
+  st->ent_dist = 16;
+  for (int i = 0; i < n; i++) {
+    uint32_t c = info->palette[i];
+    st->e[i].c = c;
+    st->e[i].freq = 0;
+    st->e[i].lum = (int)(((c >> 16) & 255) * 299 + ((c >> 8) & 255) * 587 +
+                         (c & 255) * 114);
+    cmap_set(&m, c, i);
   }
-  const uint32_t w = img->width;
-  for (uint32_t y = 0; y < img->height; y++) {
+  st->co = st->dc = NULL;
+  if (!adj) {
+    size_t np = (size_t)img->width * img->height;
+    size_t step = np > 1000000 ? np / 1000000 : 1;
+    for (size_t i = 0; i < np; i += step) {
+      uint32_t v[4];
+      fetch(img, i, v);
+      int k = cmap_find(&m, argb8(img, v));
+      if (k >= 0) st->e[k].freq++;
+    }
+    return PD_OK;
+  }
+  st->co = (uint32_t *)calloc((size_t)n * n * 2, sizeof(uint32_t));
+  int16_t *row = (int16_t *)malloc(sizeof(int16_t) * 2 * img->width);
+  if (!st->co || !row) {
+    free(st->co);
+    free(row);
+    st->co = NULL;
+    return PD_ERR_NOMEM;
+  }
+  uint32_t border[256] = {0};
+  uint32_t *co = st->co, *dc = st->dc = st->co + n * n;
+  const uint32_t w = img->width, h = img->height;
+  for (uint32_t y = 0; y < h; y++) {
     int16_t *cur = row + (y & 1) * w, *up = row + (~y & 1) * w;
     for (uint32_t x = 0; x < w; x++) {
       uint32_t v[4];
       fetch(img, (size_t)y * w + x, v);
-      int k = cmap_find(m, argb8(img, v));
+      int k = cmap_find(&m, argb8(img, v));
       cur[x] = (int16_t)k;
-      if (x && cur[x - 1] != k) {
-        co[k * n + cur[x - 1]]++;
-        co[cur[x - 1] * n + k]++;
-      }
-      if (y && up[x] != k) {
-        co[k * n + up[x]]++;
-        co[up[x] * n + k]++;
-      }
+      st->e[k].freq++;
+      if (x) dc[cur[x - 1] * n + k]++;
+      if (y) dc[up[x] * n + k]++;
     }
+    border[cur[0]]++;
+    border[cur[w - 1]]++;
   }
+  for (int i = 0; i < n; i++)
+    for (int j = 0; j < n; j++)
+      co[i * n + j] = i == j ? 0 : dc[i * n + j] + dc[j * n + i];
+  for (int i = 1; i < n; i++) {
+    if (border[i] > border[st->bg]) st->bg = i;
+    if (st->e[i].freq > st->e[st->top].freq) st->top = i;
+  }
+  free(row);
+  return PD_OK;
+}
+
+/* Pinho and Neves' modified Zeng: grow a chain from the strongest pair */
+static void order_mzeng(const palstats *st, int *out) {
+  const int n = st->n;
+  const uint32_t *co = st->co;
   int seq[512], lo = 256, hi = 256;
   uint8_t used[256] = {0};
   uint32_t bv = 0;
@@ -466,39 +523,276 @@ static void adjacency_order(const pd_image *img, const cmap *m, palent *e,
     used[bk] = 1;
     for (int k = 0; k < n; k++) delta[k] += co[k * n + bk];
   }
-  palent t[256];
-  for (int i = 0; i < n; i++) t[i] = e[seq[lo + i]];
-  memcpy(e, t, sizeof(palent) * (size_t)n);
-  free(co);
-  free(row);
+  memcpy(out, seq + lo, sizeof(int) * (size_t)n);
 }
 
-static void make_palette(const pd_image *img, const pd_image_info *info,
-                         int order, png_repr *r) {
+/* greedy maximum-weight path: join chain ends by descending edge weight */
+static void order_tsp(const palstats *st, int *out) {
+  const int n = st->n;
+  const uint32_t *co = st->co;
+  int ne = 0;
+  uint64_t *edge = (uint64_t *)malloc(sizeof(uint64_t) * (size_t)n * n / 2);
+  if (!edge) {
+    for (int i = 0; i < n; i++) out[i] = i;
+    return;
+  }
+  for (int i = 0; i < n; i++)
+    for (int j = i + 1; j < n; j++)
+      if (co[i * n + j])
+        edge[ne++] = (uint64_t)(~co[i * n + j]) << 16 | (uint64_t)i << 8 | j;
+  qsort(edge, (size_t)ne, sizeof(uint64_t), cmp_u64);
+  int deg[256] = {0}, nb[256][2], head[256];
+  for (int i = 0; i < n; i++) head[i] = i;
+  for (int k = 0; k < ne; k++) {
+    int i = (int)(edge[k] >> 8 & 255), j = (int)(edge[k] & 255);
+    if (deg[i] > 1 || deg[j] > 1) continue;
+    int ri = i, rj = j;
+    while (head[ri] != ri) ri = head[ri] = head[head[ri]];
+    while (head[rj] != rj) rj = head[rj] = head[head[rj]];
+    if (ri == rj) continue;
+    head[ri] = rj;
+    nb[i][deg[i]++] = j;
+    nb[j][deg[j]++] = i;
+  }
+  free(edge);
+  uint8_t used[256] = {0};
+  int k = 0;
+  for (int s = 0; s < n; s++) {
+    if (used[s] || deg[s] > 1) continue;
+    for (int p = -1, c = s; c >= 0;) {
+      out[k++] = c;
+      used[c] = 1;
+      int nx = -1;
+      for (int t = 0; t < deg[c]; t++)
+        if (nb[c][t] != p) nx = nb[c][t];
+      p = c;
+      c = nx;
+    }
+  }
+}
+
+/* Zeng variant that inserts each color at its cheapest chain position */
+static void order_ezeng(const palstats *st, int *seq) {
+  const int n = st->n;
+  const uint32_t *co = st->co;
+  uint8_t used[256] = {0};
+  uint32_t bv = 0;
+  int ba = 0, bb = 1;
+  for (int i = 0; i < n; i++)
+    for (int j = i + 1; j < n; j++)
+      if (co[i * n + j] > bv) {
+        bv = co[i * n + j];
+        ba = i;
+        bb = j;
+      }
+  int m = 0;
+  seq[m++] = ba;
+  seq[m++] = bb;
+  used[ba] = used[bb] = 1;
+  uint64_t sum[256];
+  for (int k = 0; k < n; k++)
+    sum[k] = (uint64_t)co[k * n + ba] + co[k * n + bb];
+  while (m < n) {
+    int bk = -1;
+    for (int k = 0; k < n; k++)
+      if (!used[k] && (bk < 0 || sum[k] > sum[bk])) bk = k;
+    const uint32_t *row = co + bk * n;
+    int64_t right = 0, left = 0, cross = 0, cost = 0;
+    for (int k = 0; k < m; k++) {
+      right += row[seq[k]];
+      cost += (int64_t)row[seq[k]] * (k + 1);
+    }
+    int64_t best = cost;
+    int bp = 0;
+    for (int p = 0; p < m; p++) {
+      const uint32_t *rp = co + seq[p] * n;
+      for (int q = p + 1; q < m; q++) cross += rp[seq[q]];
+      for (int q = 0; q < p; q++) cross -= rp[seq[q]];
+      left += row[seq[p]];
+      right -= row[seq[p]];
+      cost += left - right - row[seq[p]];
+      if (cost + cross < best) {
+        best = cost + cross;
+        bp = p + 1;
+      }
+    }
+    memmove(seq + bp + 1, seq + bp, sizeof(int) * (size_t)(m - bp));
+    seq[bp] = bk;
+    m++;
+    used[bk] = 1;
+    for (int k = 0; k < n; k++) sum[k] += row[k];
+  }
+}
+
+/* swap pairs up to dist apart while that lowers the weighted index gap */
+static void swap_search(const palstats *st, int *seq, int dist) {
+  const int n = st->n;
+  const uint32_t *co = st->co;
+  for (int swaps = 2; swaps >= 2;) {
+    swaps = 0;
+    for (int a = 0; a < n - 1; a++)
+      for (int b = a + 1; b <= a + dist && b < n; b++) {
+        const uint32_t *ra = co + seq[a] * n, *rb = co + seq[b] * n;
+        int64_t d = 0, g = b - a;
+        for (int i = 0; i < a; i++)
+          d += ((int64_t)ra[seq[i]] - rb[seq[i]]) * g;
+        for (int i = a + 1; i < b; i++)
+          d += ((int64_t)ra[seq[i]] - rb[seq[i]]) * (a + b - 2 * i);
+        for (int i = b + 1; i < n; i++)
+          d -= ((int64_t)ra[seq[i]] - rb[seq[i]]) * g;
+        if (d < 0) {
+          int x = seq[a];
+          seq[a] = seq[b];
+          seq[b] = x;
+          swaps++;
+        }
+      }
+  }
+}
+
+/* x * log2(x) in 16.16 fixed point, from a mantissa table */
+PD_INLINE int64_t xlogx(int64_t x, const int32_t *tab) {
+  if (x <= 0) return 0;
+  int e = 63 - __builtin_clzll((uint64_t)x);
+  int m = e >= 11 ? (int)(x >> (e - 11)) & 2047 : (int)(x << (11 - e)) & 2047;
+  return x * (((int64_t)e << 16) + tab[m]);
+}
+
+typedef struct {
+  int64_t dl[256];
+  int stamp, nt;
+  int mark[256];
+  uint8_t list[256];
+} ent_delta;
+
+PD_INLINE void ent_add(ent_delta *e, int d, int64_t v) {
+  d &= 255;
+  if (e->mark[d] != e->stamp) {
+    e->mark[d] = e->stamp;
+    e->dl[d] = 0;
+    e->list[e->nt++] = (uint8_t)d;
+  }
+  e->dl[d] += v;
+}
+
+/* swap pairs while it sharpens the histogram of neighbor index gaps */
+static void refine_ent(const palstats *st, int *seq, int dist) {
+  const int n = st->n;
+  const uint32_t *dc = st->dc;
+  uint8_t *nb = (uint8_t *)malloc((size_t)n * n);
+  if (!nb) return;
+  int nn[256], pos[256];
+  for (int x = 0; x < n; x++) {
+    nn[x] = 0;
+    for (int z = 0; z < n; z++)
+      if (z != x && (dc[x * n + z] || dc[z * n + x])) nb[x * n + nn[x]++] = z;
+  }
+  int32_t tab[2048];
+  for (int i = 0; i < 2048; i++)
+    tab[i] = (int32_t)(pd_log2(1 + i / 2048.0) * 65536 + 0.5);
+  int64_t hist[256] = {0}, hl[256];
+  for (int i = 0; i < n; i++) pos[seq[i]] = i;
+  for (int a = 0; a < n; a++)
+    for (int b = 0; b < n; b++)
+      hist[(pos[b] - pos[a]) & 255] += dc[a * n + b];
+  for (int d = 0; d < 256; d++) hl[d] = xlogx(hist[d], tab);
+  ent_delta e;
+  memset(&e, 0, sizeof(e));
+  for (int round = 0, swaps = 1; swaps && round < 16; round++) {
+    swaps = 0;
+    for (int a = 1; a < n - 1; a++)
+      for (int b = a + 1; b <= a + dist && b < n; b++) {
+        int x = seq[a], y = seq[b];
+        e.stamp++;
+        e.nt = 0;
+        for (int k = 0; k < nn[x]; k++) {
+          int z = nb[x * n + k], i = pos[z];
+          if (z == y) continue;
+          ent_add(&e, a - i, -(int64_t)dc[z * n + x]);
+          ent_add(&e, b - i, dc[z * n + x]);
+          ent_add(&e, i - a, -(int64_t)dc[x * n + z]);
+          ent_add(&e, i - b, dc[x * n + z]);
+        }
+        for (int k = 0; k < nn[y]; k++) {
+          int z = nb[y * n + k], i = pos[z];
+          if (z == x) continue;
+          ent_add(&e, b - i, -(int64_t)dc[z * n + y]);
+          ent_add(&e, a - i, dc[z * n + y]);
+          ent_add(&e, i - b, -(int64_t)dc[y * n + z]);
+          ent_add(&e, i - a, dc[y * n + z]);
+        }
+        int64_t xy = (int64_t)dc[x * n + y] - dc[y * n + x];
+        ent_add(&e, b - a, -xy);
+        ent_add(&e, a - b, xy);
+        int64_t gain = 0;
+        for (int k = 0; k < e.nt; k++) {
+          int d = e.list[k];
+          if (e.dl[d]) gain += xlogx(hist[d] + e.dl[d], tab) - hl[d];
+        }
+        if (gain <= 0) continue;
+        for (int k = 0; k < e.nt; k++) {
+          int d = e.list[k];
+          hist[d] += e.dl[d];
+          hl[d] = xlogx(hist[d], tab);
+        }
+        seq[a] = y;
+        seq[b] = x;
+        pos[x] = b;
+        pos[y] = a;
+        swaps++;
+      }
+  }
+  free(nb);
+}
+
+/* c first, then the longer side of the chain that met it */
+static void put_first(int *seq, int n, int c) {
+  int p = 0, t[256];
+  while (p < n && seq[p] != c) p++;
+  if (p == n) return;
+  int k = 0;
+  t[k++] = c;
+  if (p >= n - 1 - p) {
+    for (int i = p - 1; i >= 0; i--) t[k++] = seq[i];
+    for (int i = n - 1; i > p; i--) t[k++] = seq[i];
+  } else {
+    for (int i = p + 1; i < n; i++) t[k++] = seq[i];
+    for (int i = 0; i < p; i++) t[k++] = seq[i];
+  }
+  memcpy(seq, t, sizeof(int) * (size_t)n);
+}
+
+static void make_palette(palstats *st, int order, png_repr *r) {
+  const int n = st->n;
   palent e[256];
-  cmap m;
-  cmap_init(&m);
-  int n = info->ncolors;
-  for (int i = 0; i < n; i++) {
-    e[i].c = info->palette[i];
-    e[i].freq = 0;
-    uint32_t c = e[i].c;
-    e[i].lum = (int)(((c >> 16) & 255) * 299 + ((c >> 8) & 255) * 587 +
-                     (c & 255) * 114);
-    cmap_set(&m, c, i);
+  int seq[256];
+  memcpy(e, st->e, sizeof(palent) * (size_t)n);
+  if (order == PAL_FREQ || order == PAL_LUM || !st->co) {
+    qsort(e, (size_t)n, sizeof(palent),
+          order == PAL_LUM ? pal_cmp_lum : pal_cmp_freq);
+  } else {
+    uint64_t np = 0;
+    for (int i = 0; i < n; i++) np += st->e[i].freq;
+    int big = (uint64_t)st->e[st->top].freq * 20 >= np * 3;
+    if (order == PAL_BATT) {
+      order_tsp(st, seq);
+    } else if (order == PAL_MZENG) {
+      order_mzeng(st, seq);
+    } else {
+      if (!st->have_ez) {
+        order_ezeng(st, st->ez);
+        swap_search(st, st->ez, 16);
+        st->have_ez = 1;
+      }
+      memcpy(seq, st->ez, sizeof(int) * (size_t)n);
+    }
+    if (order == PAL_EZENG_BG)
+      put_first(seq, n, st->bg);
+    else if (order == PAL_BATT || (order != PAL_MZENG && big))
+      put_first(seq, n, st->top);
+    if (order == PAL_EZENT && n > 16) refine_ent(st, seq, st->ent_dist);
+    for (int i = 0; i < n; i++) e[i] = st->e[seq[i]];
   }
-  size_t np = (size_t)img->width * img->height;
-  size_t step = np > 1000000 ? np / 1000000 : 1;
-  for (size_t i = 0; i < np; i += step) {
-    uint32_t v[4];
-    fetch(img, i, v);
-    int k = cmap_find(&m, argb8(img, v));
-    if (k >= 0) e[k].freq++;
-  }
-  if (order == 2)
-    adjacency_order(img, &m, e, n);
-  else
-    qsort(e, (size_t)n, sizeof(palent), order ? pal_cmp_lum : pal_cmp_freq);
   r->ct = 3;
   r->npal = n;
   r->ntrns = 0;
@@ -768,6 +1062,11 @@ static int slot_bpp(const repr_slot *s) {
   return b < 1 ? 1 : b;
 }
 
+static size_t plte_bytes(const png_repr *r) {
+  if (r->ct != 3) return 0;
+  return (size_t)r->npal * 3 + (r->ntrns ? 12 + (size_t)r->ntrns : 0);
+}
+
 static void run_trial(void *vctx, int i) {
   trial_ctx *c = (trial_ctx *)vctx;
   trial *t = &c->trials[i];
@@ -790,7 +1089,7 @@ static void run_trial(void *vctx, int i) {
     }
     t->err = pd_deflate_mt(f, rb1 * sh * stripes, c->deflate_effort, 1, 1, &z);
     free(f);
-    t->size = z.n * 4;
+    t->size = z.n * 4 + plte_bytes(&s->repr);
     pd_buf_free(&z);
     return;
   }
@@ -802,7 +1101,7 @@ static void run_trial(void *vctx, int i) {
   apply_filter(s->rows, s->rb, 0, h, slot_bpp(s), t->strat, f);
   t->err = pd_deflate_mt(f, rb1 * h, c->deflate_effort, 1, c->threads_inner, &z);
   free(f);
-  t->size = z.n;
+  t->size = z.n + plte_bytes(&s->repr);
   if (c->keep && !t->err)
     t->z = z;
   else
@@ -877,13 +1176,22 @@ static int write_png(const pd_image *img, const png_repr *r, const pd_buf *z,
 
 static int add_repr(repr_slot *slots, int *n, const pd_image *img,
                     const png_repr *r) {
-  if (*n >= 8) return PD_OK;
+  if (*n >= 10) return PD_OK;
   repr_slot *s = &slots[*n];
   s->repr = *r;
   int err = make_rows(img, &s->repr, &s->rows, &s->rb);
   if (err) return err;
   (*n)++;
   return PD_OK;
+}
+
+static int add_new_repr(repr_slot *slots, int *n, const pd_image *img,
+                        const png_repr *r) {
+  for (int s = 0; s < *n; s++)
+    if (slots[s].repr.bd == r->bd &&
+        !memcmp(slots[s].repr.argb, r->argb, sizeof(uint32_t) * r->npal))
+      return PD_OK;
+  return add_repr(slots, n, img, r);
 }
 
 typedef struct {
@@ -919,7 +1227,9 @@ static png_plan plan_for(int effort, int lowbits) {
 
 static int trial_cmp(const void *a, const void *b) {
   const trial *x = (const trial *)a, *y = (const trial *)b;
-  return x->size < y->size ? -1 : x->size > y->size;
+  if (x->size != y->size) return x->size < y->size ? -1 : 1;
+  if (x->slot != y->slot) return x->slot - y->slot;
+  return x->strat - y->strat;
 }
 
 static int png_encode_ex(const pd_image *img, const pd_options *o,
@@ -934,21 +1244,29 @@ static int png_encode_ex(const pd_image *img, const pd_options *o,
   int depth8 = img->depth == 8 || info.depth8_exact;
   int alpha = info.has_alpha;
 
-  repr_slot slots[8];
+  repr_slot slots[10];
   int nslots = 0, err = PD_OK;
   png_repr r;
   memset(&r, 0, sizeof(r));
 
   int lowbits;
   if (info.ncolors <= 256) {
-    make_palette(img, &info, 0, &r);
-    if ((err = add_repr(slots, &nslots, img, &r))) goto done;
-    if (o->effort >= 4 && info.ncolors > 2) {
-      make_palette(img, &info, 1, &r);
-      if ((err = add_repr(slots, &nslots, img, &r))) goto done;
-      make_palette(img, &info, 2, &r);
-      if ((err = add_repr(slots, &nslots, img, &r))) goto done;
+    palstats st;
+    int nord = o->effort >= 7 ? PAL_N : o->effort >= 4 ? PAL_EZENG : 1;
+    if (info.ncolors <= 2) nord = 1;
+    if ((err = pal_stats(img, &info, nord > 1, &st))) goto done;
+    st.ent_dist = o->effort >= 7 ? 16 : 4;
+    for (int k = 0; k < nord && !err; k++) {
+      make_palette(&st, k, &r);
+      err = add_new_repr(slots, &nslots, img, &r);
     }
+    if (!err && o->effort >= 4 && st.n <= 16) {
+      make_palette(&st, PAL_FREQ, &r);
+      r.bd = 8;
+      err = add_new_repr(slots, &nslots, img, &r);
+    }
+    free(st.co);
+    if (err) goto done;
   }
   if (o->effort >= 3 || nslots == 0) {
     memset(&r, 0, sizeof(r));
@@ -993,6 +1311,15 @@ static int png_encode_ex(const pd_image *img, const pd_options *o,
     qsort(tr, (size_t)ntr, sizeof(trial), trial_cmp);
   }
   int nf = plan.finalists < ntr ? plan.finalists : ntr;
+  if (lowbits && o->effort >= 7 && nf > 1) {
+    int k = 0;
+    while (k < ntr && tr[k].strat != F_NONE) k++;
+    if (k >= nf && k < ntr) {
+      trial t = tr[nf - 1];
+      tr[nf - 1] = tr[k];
+      tr[k] = t;
+    }
+  }
   for (int k = 0; k < nf; k++) tr[k].size = 0;
   trial_ctx fc = {img, slots, tr, plan.final_effort, 0, 1, 1};
   if (raw < (2u << 20) && nf > 1) {
