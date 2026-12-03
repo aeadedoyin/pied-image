@@ -22,5 +22,7 @@ libjpeg-turbo at typical web sizes, while encoding 3x faster than mozjpeg. Its
 lossy WebP is 0.4 dB sharper (RGB PSNR) than libwebp's default, which sharp
 uses, and 0.3 dB sharper than its slowest method, mostly from RGB-aware chroma
 downsampling; libwebp keeps a slight edge in luma SSIM. For PNG, effort 9 ties
-oxipng; the default effort is 2% bigger than oxipng and 2.7x faster.
+oxipng; the default effort is 2% bigger than oxipng and 2.7x faster. On
+256-color images effort 9 picks the palette order per image and edges past
+oxipng `-o max` (wizard.png, stripped: 71,825 vs 72,090 bytes).
 
