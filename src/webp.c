@@ -6401,3 +6401,29 @@ done:
   free(fr);
   return err;
 }
+
+static int has_lossy_chunk(const uint8_t *p, const uint8_t *end, int top) {
+  while (end - p >= 8) {
+    uint32_t sz = pd_rd_le32(p + 4);
+    if (sz > (size_t)(end - p - 8)) break;
+    if (!memcmp(p, "VP8 ", 4)) return 1;
+    if (top && !memcmp(p, "ANMF", 4) && sz > 16 &&
+        has_lossy_chunk(p + 8 + 16, p + 8 + sz, 0))
+      return 1;
+    p += 8 + (size_t)sz + (sz & 1);
+  }
+  return 0;
+}
+
+/* Lossless sources stay lossless. */
+int pd_webp_optimize(const uint8_t *d, size_t n, const pd_options *o,
+                     pd_buf *out) {
+  pd_image img;
+  int err = pd_webp_decode(d, n, &img);
+  if (err) return err;
+  pd_options eo = *o;
+  if (n >= 12 && !has_lossy_chunk(d + 12, d + n, 1)) eo.lossless = 1;
+  err = pd_webp_encode(&img, &eo, out);
+  pd_image_free(&img);
+  return err;
+}
