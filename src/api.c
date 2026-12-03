@@ -172,7 +172,7 @@ int pd_encode_anim(const pd_anim *a, pd_format f, const pd_options *o,
   if ((unsigned)f >= PD_FMT_COUNT || !codecs[f].enc) return PD_ERR_UNSUPPORTED;
   pd_options tmp;
   o = opts(o, &tmp);
-  if (a->count == 1 || f != PD_FMT_GIF) {
+  if (a->count == 1 || (f != PD_FMT_GIF && f != PD_FMT_WEBP)) {
     pd_image first = a->frames[0].image;
     if (!first.icc_len) {
       first.icc = a->icc;
@@ -181,7 +181,9 @@ int pd_encode_anim(const pd_anim *a, pd_format f, const pd_options *o,
     return pd_encode(&first, f, o, out, len);
   }
   pd_buf b = {0};
-  return finish(&b, pd_gif_encode_anim(a, o, &b), out, len);
+  int err = f == PD_FMT_GIF ? pd_gif_encode_anim(a, o, &b)
+                            : pd_webp_encode_anim(a, o, &b);
+  return finish(&b, err, out, len);
 }
 
 int pd_optimize(const uint8_t *d, size_t n, const pd_options *o,

@@ -6097,6 +6097,16 @@ static int put_chunk(pd_buf *b, const char *tag, const uint8_t *d, size_t n) {
   return PD_OK;
 }
 
+static int encode_bits(const uint32_t *argb, uint32_t w, uint32_t h,
+                       const pd_options *o, int lossy, int alpha, pd_buf *bs,
+                       pd_buf *al) {
+  if (!lossy) return vp8l_encode(argb, w, h, o, bs);
+  if (w > 16383 || h > 16383) return PD_ERR_LIMIT;
+  int err = vp8_encode(argb, w, h, o, bs);
+  if (!err && alpha) err = alph_encode(argb, w, h, o, al);
+  return err;
+}
+
 int pd_webp_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
   if (!img || !img->pixels || !img->width || !img->height || !out)
     return PD_ERR_ARG;
@@ -6127,13 +6137,7 @@ int pd_webp_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
   pd_image_free(&tmp);
   const int lossy = o && !o->lossless;
   pd_buf bs = {0}, al = {0};
-  if (lossy && (w > 16383 || h > 16383)) err = PD_ERR_LIMIT;
-  else if (lossy) {
-    err = vp8_encode(argb, w, h, o, &bs);
-    if (!err && alpha) err = alph_encode(argb, w, h, o, &al);
-  } else {
-    err = vp8l_encode(argb, w, h, o, &bs);
-  }
+  err = encode_bits(argb, w, h, o, lossy, alpha, &bs, &al);
   free(argb);
   if (err) {
     pd_buf_free(&bs);
@@ -6170,5 +6174,230 @@ int pd_webp_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
 fail:
   pd_buf_free(&bs);
   pd_buf_free(&al);
+  return err;
+}
+
+typedef struct {
+  uint32_t r[4]; /* x, y, w, h; x and y even */
+  uint32_t duration;
+  int blend, try_both;
+  uint32_t *px, *alt; /* blend variant when try_both, else the one to use */
+  pd_buf bs, al;
+  int err;
+} wframe;
+
+typedef struct {
+  wframe *f;
+  pd_options o;
+  int lossy;
+} wctx;
+
+static int has_alpha(const uint32_t *px, size_t n) {
+  for (size_t i = 0; i < n; i++)
+    if ((px[i] >> 24) != 255) return 1;
+  return 0;
+}
+
+static void wframe_encode(void *vctx, int i) {
+  wctx *c = (wctx *)vctx;
+  wframe *f = &c->f[i];
+  size_t n = (size_t)f->r[2] * f->r[3];
+  f->err = encode_bits(f->px, f->r[2], f->r[3], &c->o, c->lossy,
+                       has_alpha(f->px, n), &f->bs, &f->al);
+  if (f->err || !f->try_both) return;
+  pd_buf bs = {0}, al = {0};
+  f->err = encode_bits(f->alt, f->r[2], f->r[3], &c->o, c->lossy,
+                       has_alpha(f->alt, n), &bs, &al);
+  if (!f->err && bs.n + al.n < f->bs.n + f->al.n) {
+    pd_buf_free(&f->bs);
+    pd_buf_free(&f->al);
+    f->bs = bs;
+    f->al = al;
+    f->blend = 1;
+    return;
+  }
+  pd_buf_free(&bs);
+  pd_buf_free(&al);
+}
+
+PD_INLINE int argb_same(uint32_t a, uint32_t b) {
+  return a == b || (!(a >> 24) && !(b >> 24));
+}
+
+static void argb_box(const uint32_t *a, const uint32_t *b, uint32_t w,
+                     uint32_t h, uint32_t *r) {
+  uint32_t x0 = w, y0 = h, x1 = 0, y1 = 0;
+  for (uint32_t y = 0; y < h; y++) {
+    const uint32_t *pa = a + (size_t)y * w, *pb = b + (size_t)y * w;
+    uint32_t l = 0, rr = w;
+    while (l < w && argb_same(pa[l], pb[l])) l++;
+    if (l == w) continue;
+    while (argb_same(pa[rr - 1], pb[rr - 1])) rr--;
+    if (l < x0) x0 = l;
+    if (rr - 1 > x1) x1 = rr - 1;
+    if (y < y0) y0 = y;
+    y1 = y;
+  }
+  if (x0 > x1) x0 = x1 = y0 = y1 = 0;
+  x0 &= ~1u;
+  y0 &= ~1u;
+  r[0] = x0;
+  r[1] = y0;
+  r[2] = x1 - x0 + 1;
+  r[3] = y1 - y0 + 1;
+}
+
+/* Blending can only keep unchanged pixels if every changed one is opaque. */
+static int wframe_cut(wframe *f, const uint32_t *cur, const uint32_t *shown,
+                      uint32_t cw, int lossy, int both) {
+  size_t n = (size_t)f->r[2] * f->r[3];
+  uint32_t *plain = (uint32_t *)malloc(n * 4);
+  uint32_t *bl = (uint32_t *)malloc(n * 4);
+  if (!plain || !bl) {
+    free(plain);
+    free(bl);
+    return PD_ERR_NOMEM;
+  }
+  int can_blend = 1;
+  for (uint32_t y = 0; y < f->r[3]; y++)
+    for (uint32_t x = 0; x < f->r[2]; x++) {
+      size_t s = (size_t)(f->r[1] + y) * cw + f->r[0] + x;
+      size_t d = (size_t)y * f->r[2] + x;
+      uint32_t c = cur[s];
+      plain[d] = c;
+      if (argb_same(c, shown[s]))
+        bl[d] = lossy ? c & 0xffffff : 0;
+      else {
+        bl[d] = c;
+        can_blend &= (c >> 24) == 255;
+      }
+    }
+  if (can_blend && both) {
+    f->px = plain;
+    f->alt = bl;
+    f->try_both = 1;
+  } else if (can_blend) {
+    f->px = bl;
+    f->blend = 1;
+    free(plain);
+  } else {
+    f->px = plain;
+    free(bl);
+  }
+  return PD_OK;
+}
+
+static void put24(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+  p[2] = (uint8_t)(v >> 16);
+}
+
+static int write_webp_anim(pd_buf *out, const pd_anim *a, const wframe *fr,
+                           int nfr, int lossy, int icc) {
+  int alpha = 0;
+  size_t total = 4 + 18 + 14;
+  for (int i = 0; i < nfr; i++) {
+    const wframe *f = &fr[i];
+    alpha |= f->al.n || f->blend ||
+             has_alpha(f->px, (size_t)f->r[2] * f->r[3]);
+    total += 8 + 16 + 8 + f->bs.n + (f->bs.n & 1);
+    if (f->al.n) total += 8 + f->al.n + (f->al.n & 1);
+  }
+  if (icc) total += 8 + a->icc_len + (a->icc_len & 1);
+  if (total > 0xfffffff0u) return PD_ERR_LIMIT;
+  uint8_t x[10] = {0};
+  x[0] = (uint8_t)(0x02 | (icc ? 0x20 : 0) | (alpha ? 0x10 : 0));
+  put24(x + 4, a->width - 1);
+  put24(x + 7, a->height - 1);
+  uint32_t loop = a->loop > 65535 ? 65535 : a->loop;
+  uint8_t anim[6] = {0, 0, 0, 0, (uint8_t)loop, (uint8_t)(loop >> 8)};
+  if (pd_buf_put(out, "RIFF", 4) || pd_buf_le32(out, (uint32_t)total) ||
+      pd_buf_put(out, "WEBP", 4) || put_chunk(out, "VP8X", x, 10) ||
+      (icc && put_chunk(out, "ICCP", a->icc, a->icc_len)) ||
+      put_chunk(out, "ANIM", anim, 6))
+    return PD_ERR_NOMEM;
+  for (int i = 0; i < nfr; i++) {
+    const wframe *f = &fr[i];
+    size_t sz = 16 + 8 + f->bs.n + (f->bs.n & 1);
+    if (f->al.n) sz += 8 + f->al.n + (f->al.n & 1);
+    uint8_t h[16];
+    put24(h, f->r[0] / 2);
+    put24(h + 3, f->r[1] / 2);
+    put24(h + 6, f->r[2] - 1);
+    put24(h + 9, f->r[3] - 1);
+    put24(h + 12, f->duration);
+    h[15] = (uint8_t)(f->blend ? 0 : 2);
+    if (pd_buf_put(out, "ANMF", 4) || pd_buf_le32(out, (uint32_t)sz) ||
+        pd_buf_put(out, h, 16) ||
+        (f->al.n && put_chunk(out, "ALPH", f->al.p, f->al.n)) ||
+        put_chunk(out, lossy ? "VP8 " : "VP8L", f->bs.p, f->bs.n))
+      return PD_ERR_NOMEM;
+  }
+  return PD_OK;
+}
+
+int pd_webp_encode_anim(const pd_anim *a, const pd_options *o, pd_buf *out) {
+  if (!a->count || !a->width || !a->height) return PD_ERR_ARG;
+  if (a->width > 16384 || a->height > 16384) return PD_ERR_LIMIT;
+  pd_options dflt;
+  pd_options_default(&dflt);
+  if (!o) o = &dflt;
+  const int lossy = !o->lossless;
+  uint32_t cw = a->width, ch = a->height;
+  size_t npix = (size_t)cw * ch;
+  wframe *fr = (wframe *)calloc(a->count, sizeof(wframe));
+  uint32_t *shown = (uint32_t *)calloc(npix, 4);
+  uint32_t *cur = (uint32_t *)malloc(npix * 4);
+  int nfr = 0, err = PD_OK;
+  if (!fr || !shown || !cur) {
+    err = PD_ERR_NOMEM;
+    goto done;
+  }
+  for (uint32_t i = 0; i < a->count; i++) {
+    pd_image tmp;
+    const uint8_t *px;
+    if ((err = pd_anim_rgba(a, i, &tmp, &px))) goto done;
+    for (size_t k = 0; k < npix; k++, px += 4)
+      cur[k] = (uint32_t)px[3] << 24 | (uint32_t)px[0] << 16 |
+               (uint32_t)px[1] << 8 | px[2];
+    pd_image_free(&tmp);
+    uint32_t dur = a->frames[i].duration;
+    if (dur > 0xffffff) dur = 0xffffff;
+    wframe *prev = nfr ? &fr[nfr - 1] : NULL;
+    if (prev && prev->duration + dur <= 0xffffff &&
+        !memcmp(cur, shown, npix * 4)) {
+      prev->duration += dur;
+      continue;
+    }
+    wframe *f = &fr[nfr++];
+    argb_box(shown, cur, cw, ch, f->r);
+    f->duration = dur;
+    if ((err = wframe_cut(f, cur, shown, cw, lossy, !lossy && o->effort >= 7)))
+      goto done;
+    uint32_t *t = shown;
+    shown = cur;
+    cur = t;
+  }
+  wctx ctx = {fr, *o, lossy};
+  if (nfr > 1) ctx.o.threads = 1;
+  pd_parallel_for(nfr, o->threads, wframe_encode, &ctx);
+  for (int i = 0; i < nfr; i++)
+    if (fr[i].err) {
+      err = fr[i].err;
+      goto done;
+    }
+  err = write_webp_anim(out, a, fr, nfr, lossy,
+                        a->icc && a->icc_len && !o->strip);
+done:
+  free(shown);
+  free(cur);
+  for (int i = 0; fr && i < nfr; i++) {
+    free(fr[i].px);
+    free(fr[i].alt);
+    pd_buf_free(&fr[i].bs);
+    pd_buf_free(&fr[i].al);
+  }
+  free(fr);
   return err;
 }

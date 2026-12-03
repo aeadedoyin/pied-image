@@ -137,6 +137,7 @@ int pd_gif_encode_anim(const pd_anim *a, const pd_options *o, pd_buf *out);
 int pd_webp_decode(const uint8_t *d, size_t n, pd_image *out);
 int pd_webp_encode(const pd_image *img, const pd_options *o, pd_buf *out);
 int pd_webp_decode_anim(const uint8_t *d, size_t n, pd_anim *out);
+int pd_webp_encode_anim(const pd_anim *a, const pd_options *o, pd_buf *out);
 
 int pd_bmp_decode(const uint8_t *d, size_t n, pd_image *out);
 int pd_bmp_encode(const pd_image *img, const pd_options *o, pd_buf *out);
