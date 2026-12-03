@@ -5151,6 +5151,7 @@ typedef struct {
   int *prog;
   int i4modes, rdq;
   int py0, py1; /* macroblock rows covered by the current pass */
+  int flv[4];
 } venc;
 
 PD_INLINE int sse_blk(const uint8_t *a, size_t as, const uint8_t *b, int bs,
@@ -5578,9 +5579,9 @@ static void venc_probs(venc *E, uint32_t (*st)[2], uint8_t *upd) {
   }
 }
 
-/* SSE of the frame after loop filtering at a given level (luma+chroma). */
-static double venc_filter_sse(const venc *E, int level, int sharp,
-                              int y0, int y1) {
+/* Per-segment SSE of rows y0..y1 after loop filtering with levels lv. */
+static void venc_filter_sse(const venc *E, const int *lv, int y0, int y1,
+                            double *sse) {
   vp8d d;
   memset(&d, 0, sizeof(d));
   d.mbw = E->mbw;
@@ -5592,7 +5593,7 @@ static double venc_filter_sse(const venc *E, int level, int sharp,
   d.U = (uint8_t *)malloc(un);
   d.V = (uint8_t *)malloc(un);
   d.mbinfo = (uint8_t *)malloc((size_t)d.mbw * d.mbh);
-  double s = -1;
+  for (int s = 0; s < 4; s++) sse[s] = -1;
   if (d.Y && d.U && d.V && d.mbinfo) {
     memcpy(d.Y, E->ry + (size_t)y0 * 16 * d.ys, yn);
     memcpy(d.U, E->ru + (size_t)y0 * 8 * d.uvs, un);
@@ -5601,49 +5602,52 @@ static double venc_filter_sse(const venc *E, int level, int sharp,
       const vmb *mb = &E->mb[(size_t)y0 * E->mbw + i];
       d.mbinfo[i] = (uint8_t)(mb->seg | mb->is4 << 2 | mb->inner << 3);
     }
-    d.level = level;
-    d.sharp = sharp;
-    d.use_seg = 0;
-    d.ftype = level ? 2 : 0;
+    d.use_seg = 1;
+    d.abs_delta = 1;
+    for (int s = 0; s < 4; s++) {
+      d.seg_lf[s] = lv[s];
+      if (lv[s] > d.level) d.level = lv[s];
+      sse[s] = 0;
+    }
+    d.ftype = d.level ? 2 : 0;
     vp8_fstrengths(&d);
     if (d.ftype) vp8_filter(&d);
-    s = 0;
-    for (size_t i = 0; i < yn; i++) {
-      int t = d.Y[i] - E->sy[(size_t)y0 * 16 * d.ys + i];
-      s += t * t;
-    }
-    for (size_t i = 0; i < un; i++) {
-      int a = d.U[i] - E->su[(size_t)y0 * 8 * d.uvs + i];
-      int b = d.V[i] - E->sv[(size_t)y0 * 8 * d.uvs + i];
-      s += a * a + b * b;
-    }
+    for (int my = 0; my < d.mbh; my++)
+      for (int mx = 0; mx < d.mbw; mx++) {
+        int sg = d.mbinfo[my * d.mbw + mx] & 3;
+        size_t o = (size_t)my * 16 * d.ys + (size_t)mx * 16;
+        const uint8_t *sy = E->sy + (size_t)y0 * 16 * d.ys + o;
+        int t = sse_blk(sy, d.ys, d.Y + o, (int)d.ys, 16, 16);
+        o = (size_t)my * 8 * d.uvs + (size_t)mx * 8;
+        size_t so = (size_t)y0 * 8 * d.uvs + o;
+        t += sse_blk(E->su + so, d.uvs, d.U + o, (int)d.uvs, 8, 8);
+        t += sse_blk(E->sv + so, d.uvs, d.V + o, (int)d.uvs, 8, 8);
+        sse[sg] += t;
+      }
   }
   free(d.Y);
   free(d.U);
   free(d.V);
   free(d.mbinfo);
-  return s;
 }
 
 typedef struct {
   const venc *E;
-  const int *levels;
-  double *sse;
+  int (*lv)[4];
+  double (*sse)[4];
   int y0, y1;
 } vfjob;
 
 static void vf_run(void *ctx, int i) {
   vfjob *j = (vfjob *)ctx;
-  j->sse[i] = venc_filter_sse(j->E, j->levels[i], 0, j->y0, j->y1);
+  venc_filter_sse(j->E, j->lv[i], j->y0, j->y1, j->sse[i]);
 }
 
+/* Picks each segment's filter level by the SSE of its own macroblocks. */
 static int venc_pick_filter(venc *E) {
-  int lv[16], nl = 0;
-  int base = E->q[0].qi;
+  int lv[16][4], nl = 0;
+  double sse[16][4];
   int step = E->effort >= 7 ? 4 : 8;
-  for (int l = 0; l <= 63 && nl < 16; l += step) lv[nl++] = l;
-  (void)base;
-  double sse[16];
   int y0 = 0, y1 = E->mbh;
   size_t cap = E->effort >= 8 ? 8192 : 1024;
   if ((size_t)E->mbw * E->mbh > cap) {
@@ -5653,28 +5657,52 @@ static int venc_pick_filter(venc *E) {
     y0 = (E->mbh - band) / 2;
     y1 = y0 + band;
   }
+  for (int l = 0; l <= 63 && nl < 16; l += step, nl++)
+    for (int s = 0; s < 4; s++) lv[nl][s] = l;
   vfjob j = {E, lv, sse, y0, y1};
   pd_parallel_for(nl, E->threads, vf_run, &j);
-  int best = 0;
+  int best[4], seen[4] = {0}, all = 0;
+  double bs[4];
+  for (int i = y0 * E->mbw; i < y1 * E->mbw; i++) seen[E->mb[i].seg] = 1;
   for (int i = 1; i < nl; i++)
-    if (sse[i] >= 0 && sse[i] < sse[best]) best = i;
-  int bl = lv[best];
-  if (E->effort >= 5) {
-    int lo = bl - step + 1 < 0 ? 0 : bl - step + 1, hi = bl + step - 1;
-    if (hi > 63) hi = 63;
-    nl = 0;
-    int fs = E->effort >= 8 ? 2 : 4;
-    for (int l = lo; l <= hi && nl < 16; l += step >= 8 ? fs : 1)
-      if (l != bl) lv[nl++] = l;
-    pd_parallel_for(nl, E->threads, vf_run, &j);
-    double bs = venc_filter_sse(E, bl, 0, y0, y1);
-    for (int i = 0; i < nl; i++)
-      if (sse[i] >= 0 && sse[i] < bs) {
-        bs = sse[i];
-        bl = lv[i];
-      }
+    if (sse[i][0] + sse[i][1] + sse[i][2] + sse[i][3] <
+        sse[all][0] + sse[all][1] + sse[all][2] + sse[all][3])
+      all = i;
+  for (int s = 0; s < 4; s++) {
+    int b = all;
+    for (int i = 0; i < nl && seen[s]; i++)
+      if (sse[i][s] < sse[b][s]) b = i;
+    bs[s] = sse[b][s];
+    best[s] = lv[b][s];
   }
-  return bl;
+  if (E->effort >= 5) {
+    int fs = E->effort >= 8 ? 2 : 4, inc = step >= 8 ? fs : 1;
+    nl = 0;
+    for (int dl = -step + 1; dl <= step - 1 && nl < 16; dl += inc) {
+      if (!dl) continue;
+      for (int s = 0; s < 4; s++) {
+        int l = best[s] + dl;
+        lv[nl][s] = l < 0 ? 0 : l > 63 ? 63 : l;
+      }
+      nl++;
+    }
+    pd_parallel_for(nl, E->threads, vf_run, &j);
+    for (int s = 0; s < 4; s++) {
+      int b = best[s];
+      for (int i = 0; i < nl && seen[s]; i++)
+        if (sse[i][s] < bs[s]) {
+          bs[s] = sse[i][s];
+          b = lv[i][s];
+        }
+      best[s] = b;
+    }
+  }
+  int lvl = 0;
+  for (int s = 0; s < 4; s++) {
+    E->flv[s] = s < E->nseg ? best[s] : best[0];
+    if (E->flv[s] > lvl) lvl = E->flv[s];
+  }
+  return lvl;
 }
 
 /* Finer chroma steps than luma: RGB error is sensitive to chroma. */
@@ -5848,7 +5876,7 @@ static int venc_write(venc *E, const uint8_t *upd, int level, pd_buf *out) {
     }
     for (int s = 0; s < 4; s++) {
       vbw_lit(&bw, 1, 1);
-      vbw_signed(&bw, level, 6);
+      vbw_signed(&bw, E->flv[s], 6);
     }
     for (int s = 0; s < 3; s++) {
       vbw_lit(&bw, 1, 1);
