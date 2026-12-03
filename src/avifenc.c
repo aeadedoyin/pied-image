@@ -19,6 +19,13 @@ static void box_close(pd_buf *b, size_t at) {
   b->p[at + 3] = (uint8_t)n;
 }
 
+static void put_be32_at(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+}
+
 static void put_av1c(pd_buf *b, const pd_av1_enc_cfg *c,
                      const pd_av1_enc_out *o) {
   size_t at = box_open(b, "av1C", 0, 0);
@@ -39,26 +46,83 @@ static void put_pixi(pd_buf *b, int n) {
   box_close(b, at);
 }
 
-static void put_infe(pd_buf *b, int id) {
-  size_t at = box_open(b, "infe", 1, 2u << 24);
+static void put_ispe(pd_buf *b, uint32_t w, uint32_t h) {
+  size_t at = box_open(b, "ispe", 1, 0);
+  pd_buf_be32(b, w);
+  pd_buf_be32(b, h);
+  box_close(b, at);
+}
+
+static void put_infe(pd_buf *b, int id, const char *type, int hidden) {
+  size_t at = box_open(b, "infe", 1, 2u << 24 | (uint32_t)hidden);
   pd_buf_be16(b, (uint32_t)id);
   pd_buf_be16(b, 0);
-  pd_buf_put(b, "av01", 4);
+  pd_buf_put(b, type, 4);
   pd_buf_u8(b, 0);
   box_close(b, at);
 }
 
-static int write_avif(const pd_image *img, const pd_av1_enc_cfg *cc,
-                      const pd_av1_enc_out *co, const pd_av1_enc_cfg *ac,
-                      const pd_av1_enc_out *ao, const uint8_t *icc,
-                      size_t icc_n, pd_buf *out) {
+static void put_ref(pd_buf *b, const char *type, int from, int to0, int n) {
+  size_t at = box_open(b, type, 0, 0);
+  pd_buf_be16(b, (uint32_t)from);
+  pd_buf_be16(b, (uint32_t)n);
+  for (int i = 0; i < n; i++)
+    pd_buf_be16(b, (uint32_t)(to0 + i));
+  box_close(b, at);
+}
+
+/* the image as coded: one AV1 image, or a grid of equal tiles */
+typedef struct {
+  uint32_t w, h, tw, th;
+  int cols, rows, n, alpha;
+  pd_av1_enc_cfg cc, ac;
+  pd_av1_enc_out *co, *ao;
+} avif_t;
+
+typedef struct {
+  uint8_t ix[8];
+  int n;
+} plist_t;
+
+static void padd(plist_t *l, int prop, int essential) {
+  l->ix[l->n++] = (uint8_t)(prop | (essential ? 0x80 : 0));
+}
+
+/* av1C index per tile, sharing one box between equal sequence headers */
+static int av1c_props(pd_buf *b, const pd_av1_enc_cfg *c,
+                      const pd_av1_enc_out *o, int n, int *np, int *idx) {
+  for (int i = 0; i < n; i++) {
+    idx[i] = 0;
+    for (int j = 0; j < i && !idx[i]; j++)
+      if (o[j].seq.n == o[i].seq.n && o[j].profile == o[i].profile &&
+          o[j].level == o[i].level &&
+          !memcmp(o[j].seq.p, o[i].seq.p, o[i].seq.n))
+        idx[i] = idx[j];
+    if (!idx[i]) {
+      put_av1c(b, c, &o[i]);
+      idx[i] = ++*np;
+    }
+  }
+  return *np > 127 ? PD_ERR_LIMIT : PD_OK;
+}
+
+static int write_avif(const avif_t *A, const uint8_t *icc, size_t icc_n,
+                      pd_buf *out) {
   pd_buf *b = out;
-  size_t base = b->n;
-  if (pd_buf_grow(b, 4096 + icc_n + co->data.n + (ao ? ao->data.n : 0)))
+  size_t base = b->n, need = 4096 + icc_n + (size_t)A->n * 64;
+  int grid = A->n > 1, alpha = A->alpha, n = A->n;
+  for (int i = 0; i < n; i++)
+    need += A->co[i].data.n + A->co[i].seq.n +
+            (alpha ? A->ao[i].data.n + A->ao[i].seq.n : 0);
+  if (pd_buf_grow(b, need))
     return PD_ERR_NOMEM;
-  int alpha = ao != NULL;
-  int baseline = co->profile == 0 && co->level <= 13;
-  int advanced = co->profile <= 1 && co->level <= 16;
+  int *cidx = (int *)calloc((size_t)n * 2, sizeof(int));
+  if (!cidx)
+    return PD_ERR_NOMEM;
+  int *aidx = cidx + n;
+  const pd_av1_enc_out *c0 = &A->co[0];
+  int baseline = c0->profile == 0 && c0->level <= 13;
+  int advanced = c0->profile <= 1 && c0->level <= 16;
   size_t at = box_open(b, "ftyp", 0, 0);
   pd_buf_put(b, "avif", 4);
   pd_buf_be32(b, 0);
@@ -69,6 +133,10 @@ static int write_avif(const pd_image *img, const pd_av1_enc_cfg *cc,
     pd_buf_put(b, "MA1A", 4);
   box_close(b, at);
 
+  /* ids: color image 1, then color tiles, then alpha (grid, tiles) */
+  int ctile0 = grid ? 2 : 1, aid = grid ? n + 2 : 2;
+  int atile0 = grid ? aid + 1 : 2;
+  int nitems = (grid ? n + 1 : 1) * (1 + alpha);
   size_t meta = box_open(b, "meta", 1, 0);
   at = box_open(b, "hdlr", 1, 0);
   pd_buf_be32(b, 0);
@@ -81,126 +149,185 @@ static int write_avif(const pd_image *img, const pd_av1_enc_cfg *cc,
   pd_buf_be16(b, 1);
   box_close(b, at);
 
-  at = box_open(b, "iloc", 1, 0);
+  /* iloc: coded items point into mdat, grid items into idat */
+  int lv = grid;
+  at = box_open(b, "iloc", 1, (uint32_t)lv << 24);
   pd_buf_u8(b, 0x44);
   pd_buf_u8(b, 0);
-  pd_buf_be16(b, (uint32_t)(1 + alpha));
-  size_t offpos[2];
-  for (int i = 0; i < 1 + alpha; i++) {
-    pd_buf_be16(b, (uint32_t)(i + 1));
+  pd_buf_be16(b, (uint32_t)nitems);
+  size_t *offpos = (size_t *)malloc(sizeof(size_t) * (size_t)nitems);
+  uint32_t *len = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)nitems);
+  int *isgrid = (int *)calloc((size_t)nitems, sizeof(int));
+  if (!offpos || !len || !isgrid) {
+    free(cidx);
+    free(offpos);
+    free(len);
+    free(isgrid);
+    return PD_ERR_NOMEM;
+  }
+  int big = A->w > 65535 || A->h > 65535;
+  uint32_t glen = big ? 12 : 8;
+  for (int k = 0; k < nitems; k++) {
+    int id = k + 1, a = id >= aid && alpha;
+    int g = grid && (id == 1 || id == aid);
+    int t = a ? id - atile0 : id - ctile0;
+    isgrid[k] = g;
+    len[k] = g ? glen : (uint32_t)(a ? A->ao[t].data.n : A->co[t].data.n);
+    pd_buf_be16(b, (uint32_t)id);
+    if (lv)
+      pd_buf_be16(b, (uint32_t)g);
     pd_buf_be16(b, 0);
     pd_buf_be16(b, 1);
-    offpos[i] = b->n;
+    offpos[k] = b->n;
     pd_buf_be32(b, 0);
-    pd_buf_be32(b, (uint32_t)(i ? ao->data.n : co->data.n));
+    pd_buf_be32(b, len[k]);
   }
   box_close(b, at);
 
   at = box_open(b, "iinf", 1, 0);
-  pd_buf_be16(b, (uint32_t)(1 + alpha));
-  put_infe(b, 1);
-  if (alpha)
-    put_infe(b, 2);
+  pd_buf_be16(b, (uint32_t)nitems);
+  for (int k = 0; k < nitems; k++)
+    put_infe(b, k + 1, isgrid[k] ? "grid" : "av01", grid && !isgrid[k]);
   box_close(b, at);
 
-  if (alpha) {
+  if (alpha || grid) {
     at = box_open(b, "iref", 1, 0);
-    size_t a2 = box_open(b, "auxl", 0, 0);
-    pd_buf_be16(b, 2);
-    pd_buf_be16(b, 1);
-    pd_buf_be16(b, 1);
-    box_close(b, a2);
+    if (grid)
+      put_ref(b, "dimg", 1, ctile0, n);
+    if (alpha)
+      put_ref(b, "auxl", aid, 1, 1);
+    if (grid && alpha)
+      put_ref(b, "dimg", aid, atile0, n);
     box_close(b, at);
   }
 
   size_t iprp = box_open(b, "iprp", 0, 0);
   size_t ipco = box_open(b, "ipco", 0, 0);
-  int np = 0;
-  uint8_t cprops[8], aprops[8];
-  int nc = 0, na = 0;
-  at = box_open(b, "ispe", 1, 0);
-  pd_buf_be32(b, img->width);
-  pd_buf_be32(b, img->height);
-  box_close(b, at);
-  cprops[nc++] = (uint8_t)++np;
-  aprops[na++] = (uint8_t)np;
-  put_pixi(b, cc->mono ? 1 : 3);
-  cprops[nc++] = (uint8_t)++np;
-  put_av1c(b, cc, co);
-  cprops[nc++] = (uint8_t)(++np | 0x80);
+  int np = 0, err = PD_OK;
+  plist_t pc = {{0}, 0}, pt = {{0}, 0}, pa = {{0}, 0}, pat = {{0}, 0};
+  put_ispe(b, A->w, A->h);
+  padd(&pc, ++np, 0);
+  padd(&pa, np, 0);
+  put_pixi(b, A->cc.mono ? 1 : 3);
+  padd(&pc, ++np, 0);
+  int pixi3 = np;
+  if (!grid) {
+    err = av1c_props(b, &A->cc, A->co, 1, &np, cidx);
+    padd(&pc, cidx[0], 1);
+  }
   if (icc_n) {
     at = box_open(b, "colr", 0, 0);
     pd_buf_put(b, "prof", 4);
     pd_buf_put(b, icc, icc_n);
     box_close(b, at);
-    cprops[nc++] = (uint8_t)++np;
+    padd(&pc, ++np, 0);
   }
   at = box_open(b, "colr", 0, 0);
   pd_buf_put(b, "nclx", 4);
-  pd_buf_be16(b, (uint32_t)cc->cp);
-  pd_buf_be16(b, (uint32_t)cc->tc);
-  pd_buf_be16(b, (uint32_t)cc->mc);
-  pd_buf_u8(b, cc->full_range ? 0x80 : 0);
+  pd_buf_be16(b, (uint32_t)A->cc.cp);
+  pd_buf_be16(b, (uint32_t)A->cc.tc);
+  pd_buf_be16(b, (uint32_t)A->cc.mc);
+  pd_buf_u8(b, A->cc.full_range ? 0x80 : 0);
   box_close(b, at);
-  cprops[nc++] = (uint8_t)++np;
+  padd(&pc, ++np, 0);
+  if (grid) {
+    put_ispe(b, A->tw, A->th);
+    padd(&pt, ++np, 0);
+    padd(&pat, np, 0);
+    padd(&pt, pixi3, 0);
+    if (!err)
+      err = av1c_props(b, &A->cc, A->co, n, &np, cidx);
+  }
   if (alpha) {
     put_pixi(b, 1);
-    aprops[na++] = (uint8_t)++np;
-    put_av1c(b, ac, ao);
-    aprops[na++] = (uint8_t)(++np | 0x80);
+    padd(grid ? &pat : &pa, ++np, 0);
+    if (grid)
+      padd(&pa, np, 0);
+    if (!err)
+      err = av1c_props(b, &A->ac, A->ao, n, &np, aidx);
+    if (!grid)
+      padd(&pa, aidx[0], 1);
     at = box_open(b, "auxC", 1, 0);
     static const char urn[] = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
     pd_buf_put(b, urn, sizeof(urn));
     box_close(b, at);
-    aprops[na++] = (uint8_t)++np;
+    padd(&pa, ++np, 0);
   }
   box_close(b, ipco);
   at = box_open(b, "ipma", 1, 0);
-  pd_buf_be32(b, (uint32_t)(1 + alpha));
-  pd_buf_be16(b, 1);
-  pd_buf_u8(b, (uint8_t)nc);
-  pd_buf_put(b, cprops, (size_t)nc);
-  if (alpha) {
-    pd_buf_be16(b, 2);
-    pd_buf_u8(b, (uint8_t)na);
-    pd_buf_put(b, aprops, (size_t)na);
+  pd_buf_be32(b, (uint32_t)nitems);
+  for (int k = 0; k < nitems; k++) {
+    int id = k + 1, a = alpha && id >= aid;
+    int t = a ? id - atile0 : id - ctile0;
+    const plist_t *l = isgrid[k] || !grid ? (a ? &pa : &pc) : (a ? &pat : &pt);
+    pd_buf_be16(b, (uint32_t)id);
+    pd_buf_u8(b, (uint8_t)(l->n + (grid && !isgrid[k])));
+    pd_buf_put(b, l->ix, (size_t)l->n);
+    if (grid && !isgrid[k])
+      pd_buf_u8(b, (uint8_t)(0x80 | (a ? aidx[t] : cidx[t])));
   }
   box_close(b, at);
   box_close(b, iprp);
+  if (grid) {
+    at = box_open(b, "idat", 0, 0);
+    size_t d0 = b->n;
+    for (int k = 0; k < 1 + alpha; k++) {
+      put_be32_at(b->p + offpos[k ? aid - 1 : 0], (uint32_t)(b->n - d0));
+      pd_buf_u8(b, 0);
+      pd_buf_u8(b, (uint8_t)big);
+      pd_buf_u8(b, (uint8_t)(A->rows - 1));
+      pd_buf_u8(b, (uint8_t)(A->cols - 1));
+      if (big) {
+        pd_buf_be32(b, A->w);
+        pd_buf_be32(b, A->h);
+      } else {
+        pd_buf_be16(b, A->w);
+        pd_buf_be16(b, A->h);
+      }
+    }
+    box_close(b, at);
+  }
   box_close(b, meta);
 
-  uint64_t total = (uint64_t)(b->n - base) + 8 + co->data.n +
-                   (alpha ? ao->data.n : 0);
-  if (total > 0xffffffffu)
-    return PD_ERR_LIMIT;
-  uint32_t off = (uint32_t)(b->n - base + 8);
-  at = box_open(b, "mdat", 0, 0);
-  pd_buf_put(b, co->data.p, co->data.n);
-  if (alpha)
-    pd_buf_put(b, ao->data.p, ao->data.n);
-  box_close(b, at);
-  uint32_t offs[2] = {off, off + (uint32_t)co->data.n};
-  for (int i = 0; i < 1 + alpha; i++) {
-    uint8_t *p = b->p + offpos[i];
-    p[0] = (uint8_t)(offs[i] >> 24);
-    p[1] = (uint8_t)(offs[i] >> 16);
-    p[2] = (uint8_t)(offs[i] >> 8);
-    p[3] = (uint8_t)offs[i];
+  uint64_t total = (uint64_t)(b->n - base) + 8;
+  for (int k = 0; k < nitems; k++)
+    if (!isgrid[k])
+      total += len[k];
+  if (total > 0xffffffffu && !err)
+    err = PD_ERR_LIMIT;
+  if (!err) {
+    uint32_t off = (uint32_t)(b->n - base + 8);
+    at = box_open(b, "mdat", 0, 0);
+    for (int k = 0; k < nitems; k++) {
+      if (isgrid[k])
+        continue;
+      int id = k + 1, a = alpha && id >= aid;
+      int t = a ? id - atile0 : id - ctile0;
+      const pd_buf *d = a ? &A->ao[t].data : &A->co[t].data;
+      put_be32_at(b->p + offpos[k], off);
+      pd_buf_put(b, d->p, d->n);
+      off += (uint32_t)d->n;
+    }
+    box_close(b, at);
   }
-  return PD_OK;
+  free(cidx);
+  free(offpos);
+  free(len);
+  free(isgrid);
+  return err;
 }
 
 static uint8_t clamp8(int v) {
   return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
 }
 
-/* BT.601 full-range coefficients in Q16 */
-static void rgb_to_yuv(const uint8_t *rgba, uint32_t w, uint32_t h, int ssx,
-                       int ssy, int ident, uint8_t *pl[3]) {
+/* BT.601 full-range coefficients in Q16; rgba rows are rs pixels apart */
+static void rgb_to_yuv(const uint8_t *rgba, size_t rs, uint32_t w, uint32_t h,
+                       int ssx, int ssy, int ident, uint8_t *pl[3]) {
   size_t cw = (w + (uint32_t)ssx) >> ssx;
   for (uint32_t y = 0; y < h; y++)
     for (uint32_t x = 0; x < w; x++) {
-      const uint8_t *p = rgba + ((size_t)y * w + x) * 4;
+      const uint8_t *p = rgba + ((size_t)y * rs + x) * 4;
       int yv = (19595 * p[0] + 38470 * p[1] + 7471 * p[2] + 32768) >> 16;
       pl[0][(size_t)y * w + x] = ident ? p[1] : (uint8_t)yv;
     }
@@ -215,7 +342,7 @@ static void rgb_to_yuv(const uint8_t *rgba, uint32_t w, uint32_t h, int ssx,
             yy = h - 1;
           if (xx >= w)
             xx = w - 1;
-          const uint8_t *p = rgba + ((size_t)yy * w + xx) * 4;
+          const uint8_t *p = rgba + ((size_t)yy * rs + xx) * 4;
           r += p[0];
           g += p[1];
           b += p[2];
@@ -235,18 +362,99 @@ static void rgb_to_yuv(const uint8_t *rgba, uint32_t w, uint32_t h, int ssx,
     }
 }
 
-int pd_avif_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
+/* copies a tile out of the image, repeating the last row and column */
+static void tile_copy(const pd_image *rgba, uint32_t x0, uint32_t y0,
+                      uint32_t tw, uint32_t th, uint8_t *dst) {
+  uint32_t w = rgba->width, h = rgba->height;
+  uint32_t cw = w - x0 < tw ? w - x0 : tw;
+  for (uint32_t y = 0; y < th; y++) {
+    uint32_t sy = y0 + y < h ? y0 + y : h - 1;
+    const uint8_t *s = rgba->pixels + ((size_t)sy * w + x0) * 4;
+    uint8_t *o = dst + (size_t)y * tw * 4;
+    memcpy(o, s, (size_t)cw * 4);
+    for (uint32_t x = cw; x < tw; x++)
+      memcpy(o + (size_t)x * 4, s + (size_t)(cw - 1) * 4, 4);
+  }
+}
+
+static int encode_tile(const avif_t *A, const uint8_t *rgba, size_t rs,
+                       uint32_t w, uint32_t h, pd_av1_enc_out *co,
+                       pd_av1_enc_out *ao) {
+  const pd_av1_enc_cfg *cc = &A->cc;
+  size_t n = (size_t)w * h;
+  size_t cw = (w + (uint32_t)cc->ssx) >> cc->ssx;
+  size_t ch = (h + (uint32_t)cc->ssy) >> cc->ssy;
+  uint8_t *pl[4] = {NULL, NULL, NULL, NULL};
+  pl[0] = (uint8_t *)malloc(n);
+  pl[1] = (uint8_t *)malloc(cw * ch);
+  pl[2] = (uint8_t *)malloc(cw * ch);
+  if (A->alpha)
+    pl[3] = (uint8_t *)malloc(n);
+  int err = PD_ERR_NOMEM;
+  if (!pl[0] || !pl[1] || !pl[2] || (A->alpha && !pl[3]))
+    goto done;
+  rgb_to_yuv(rgba, rs, w, h, cc->ssx, cc->ssy, cc->mc == 0, pl);
+  if (A->alpha)
+    for (uint32_t y = 0; y < h; y++)
+      for (uint32_t x = 0; x < w; x++)
+        pl[3][(size_t)y * w + x] = rgba[((size_t)y * rs + x) * 4 + 3];
+  pd_av1_enc_cfg c = *cc;
+  c.width = (int)w;
+  c.height = (int)h;
+  size_t st[3] = {w, cw, cw};
+  if ((err = pd_av1_encode(&c, (const uint8_t *const *)pl, st, co)))
+    goto done;
+  if (A->alpha) {
+    pd_av1_enc_cfg a = A->ac;
+    a.width = (int)w;
+    a.height = (int)h;
+    const uint8_t *ap[3] = {pl[3], NULL, NULL};
+    size_t ast[3] = {w, 0, 0};
+    err = pd_av1_encode(&a, ap, ast, ao);
+  }
+done:
+  for (int i = 0; i < 4; i++)
+    free(pl[i]);
+  return err;
+}
+
+/* tiles per side and tile size, so no tile exceeds lim samples */
+static void grid_split(uint32_t n, uint32_t lim, int *cnt, uint32_t *ts) {
+  uint32_t k = (n + lim - 1) / lim;
+  if (k > 256)
+    k = 256;
+  uint32_t t = (n + k - 1) / k;
+  uint32_t r = (t + 63) & ~63u;
+  if (k > 1 && (uint64_t)r * (k - 1) < n)
+    t = r;
+  else
+    t = (t + 1) & ~1u;
+  *cnt = (int)k;
+  *ts = k > 1 ? t : n;
+}
+
+int pd_avif_encode_tiled(const pd_image *img, const pd_options *o,
+                         uint32_t max_tile, pd_buf *out) {
   if (!img || !img->pixels || !out || !img->width || !img->height ||
       img->channels < 1 || img->channels > 4 ||
-      (img->depth != 8 && img->depth != 16))
+      (img->depth != 8 && img->depth != 16) || max_tile < 2)
     return PD_ERR_ARG;
-  if (img->width > 16384 || img->height > 16384)
+  if ((uint64_t)img->width * img->height > PD_MAX_PIXELS)
     return PD_ERR_LIMIT;
   pd_options def;
   if (!o) {
     pd_options_default(&def);
     o = &def;
   }
+  avif_t A;
+  memset(&A, 0, sizeof(A));
+  A.w = img->width;
+  A.h = img->height;
+  grid_split(A.w, max_tile, &A.cols, &A.tw);
+  grid_split(A.h, max_tile, &A.rows, &A.th);
+  if (A.tw > 65536 || A.th > 65536)
+    return PD_ERR_LIMIT;
+  A.n = A.cols * A.rows;
   pd_image rgba;
   memset(&rgba, 0, sizeof(rgba));
   int err = pd_image_convert(img, 4, 8, &rgba);
@@ -254,79 +462,77 @@ int pd_avif_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
     return err;
   uint32_t w = img->width, h = img->height;
   size_t n = (size_t)w * h;
-  int gray = 1, alpha = 0;
-  for (size_t i = 0; i < n && (gray || !alpha); i++) {
+  int gray = 1;
+  for (size_t i = 0; i < n && (gray || !A.alpha); i++) {
     const uint8_t *p = rgba.pixels + i * 4;
     if (p[0] != p[1] || p[1] != p[2])
       gray = 0;
     if (p[3] != 255)
-      alpha = 1;
+      A.alpha = 1;
   }
   int q = o->quality <= 0 ? 90 : o->quality > 100 ? 100 : o->quality;
   int sub = o->subsample ? o->subsample : 444;
   if (o->lossless)
     sub = 444;
-  pd_av1_enc_cfg cc;
-  memset(&cc, 0, sizeof(cc));
-  cc.width = (int)w;
-  cc.height = (int)h;
-  cc.mono = gray;
-  cc.ssx = gray || sub != 444;
-  cc.ssy = gray || sub == 420;
-  cc.cdesc = 1;
-  cc.cp = 1;
-  cc.tc = 13;
-  cc.mc = o->lossless && !gray ? 0 : 6;
-  cc.full_range = 1;
-  cc.quality = q;
-  cc.effort = o->effort;
-  cc.threads = o->threads;
-  cc.lossless = o->lossless;
+  pd_av1_enc_cfg *cc = &A.cc;
+  cc->mono = gray;
+  cc->ssx = gray || sub != 444;
+  cc->ssy = gray || sub == 420;
+  cc->cdesc = 1;
+  cc->cp = 1;
+  cc->tc = 13;
+  cc->mc = o->lossless && !gray ? 0 : 6;
+  cc->full_range = 1;
+  cc->quality = q;
+  cc->effort = o->effort;
+  cc->threads = o->threads;
+  cc->lossless = o->lossless;
   int icc = img->icc && img->icc_len && !o->strip;
   if (icc) {
-    cc.cp = 2;
-    cc.tc = 2;
+    cc->cp = 2;
+    cc->tc = 2;
   }
-  uint8_t *pl[4] = {NULL, NULL, NULL, NULL};
-  size_t cw = (w + (uint32_t)cc.ssx) >> cc.ssx;
-  size_t ch = (h + (uint32_t)cc.ssy) >> cc.ssy;
-  pl[0] = (uint8_t *)malloc(n);
-  pl[1] = (uint8_t *)malloc(cw * ch);
-  pl[2] = (uint8_t *)malloc(cw * ch);
-  if (alpha)
-    pl[3] = (uint8_t *)malloc(n);
-  pd_av1_enc_out co, ao;
-  memset(&co, 0, sizeof(co));
-  memset(&ao, 0, sizeof(ao));
-  err = PD_ERR_NOMEM;
-  if (!pl[0] || !pl[1] || !pl[2] || (alpha && !pl[3]))
+  A.ac = *cc;
+  A.ac.mono = 1;
+  A.ac.ssx = A.ac.ssy = 1;
+  A.ac.cdesc = 0;
+  A.ac.mc = 6;
+  A.co = (pd_av1_enc_out *)calloc((size_t)A.n * 2, sizeof(pd_av1_enc_out));
+  uint8_t *tile = NULL;
+  if (!A.co) {
+    err = PD_ERR_NOMEM;
     goto done;
-  rgb_to_yuv(rgba.pixels, w, h, cc.ssx, cc.ssy, cc.mc == 0, pl);
-  if (alpha)
-    for (size_t i = 0; i < n; i++)
-      pl[3][i] = rgba.pixels[i * 4 + 3];
+  }
+  A.ao = A.co + A.n;
+  if (A.n > 1 && !(tile = (uint8_t *)malloc((size_t)A.tw * A.th * 4))) {
+    err = PD_ERR_NOMEM;
+    goto done;
+  }
+  for (int i = 0; i < A.n && !err; i++) {
+    if (A.n == 1) {
+      err = encode_tile(&A, rgba.pixels, w, w, h, &A.co[0], &A.ao[0]);
+      break;
+    }
+    uint32_t x0 = (uint32_t)(i % A.cols) * A.tw;
+    uint32_t y0 = (uint32_t)(i / A.cols) * A.th;
+    tile_copy(&rgba, x0, y0, A.tw, A.th, tile);
+    err = encode_tile(&A, tile, A.tw, A.tw, A.th, &A.co[i], &A.ao[i]);
+  }
+  free(tile);
+  tile = NULL;
   pd_image_free(&rgba);
-  size_t st[3] = {w, cw, cw};
-  if ((err = pd_av1_encode(&cc, (const uint8_t *const *)pl, st, &co)))
-    goto done;
-  pd_av1_enc_cfg ac = cc;
-  if (alpha) {
-    ac.mono = 1;
-    ac.ssx = ac.ssy = 1;
-    ac.cdesc = 0;
-    ac.mc = 6;
-    const uint8_t *ap[3] = {pl[3], NULL, NULL};
-    size_t ast[3] = {w, 0, 0};
-    if ((err = pd_av1_encode(&ac, ap, ast, &ao)))
-      goto done;
-  }
-  err = write_avif(img, &cc, &co, &ac, alpha ? &ao : NULL,
-                   icc ? img->icc : NULL, icc ? img->icc_len : 0, out);
+  if (!err)
+    err = write_avif(&A, icc ? img->icc : NULL, icc ? img->icc_len : 0, out);
 done:
+  free(tile);
   pd_image_free(&rgba);
-  for (int i = 0; i < 4; i++)
-    free(pl[i]);
-  pd_av1_enc_out_free(&co);
-  pd_av1_enc_out_free(&ao);
+  if (A.co)
+    for (int i = 0; i < A.n * 2; i++)
+      pd_av1_enc_out_free(&A.co[i]);
+  free(A.co);
   return err;
+}
+
+int pd_avif_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
+  return pd_avif_encode_tiled(img, o, 16384, out);
 }

@@ -3505,8 +3505,8 @@ int pd_av1_encode(const pd_av1_enc_cfg *cfg, const uint8_t *const plane[3],
                   const size_t stride[3], pd_av1_enc_out *out) {
   pthread_once(&g_once, enc_tables);
   memset(out, 0, sizeof(*out));
-  if (cfg->width < 1 || cfg->height < 1 || cfg->width > 16384 ||
-      cfg->height > 16384)
+  if (cfg->width < 1 || cfg->height < 1 || cfg->width > 65536 ||
+      cfg->height > 65536)
     return PD_ERR_LIMIT;
   aenc_t *E = (aenc_t *)calloc(1, sizeof(aenc_t));
   if (!E)

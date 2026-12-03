@@ -31,4 +31,8 @@ int pd_av1_encode(const pd_av1_enc_cfg *cfg, const uint8_t *const plane[3],
                   const size_t stride[3], pd_av1_enc_out *out);
 void pd_av1_enc_out_free(pd_av1_enc_out *out);
 
+/* AVIF encode that splits into a grid when a side exceeds max_tile */
+int pd_avif_encode_tiled(const pd_image *img, const pd_options *o,
+                         uint32_t max_tile, pd_buf *out);
+
 #endif
