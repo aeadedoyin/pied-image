@@ -1082,8 +1082,8 @@ static void cols_to_pal(const uint32_t *cols, int nc, uint8_t *pal) {
 /* Exact palette when the colors fit, else quantized and dithered by quality.
  * Alpha below 128 maps to a black entry *tix (-1 when unused). */
 static int palettize(const uint8_t *rgba, uint32_t w, uint32_t h,
-                     int quality, uint8_t *pal, int *npal_out, int *tix_out,
-                     uint8_t *idx) {
+                     int quality, int reserve_t, uint8_t *pal, int *npal_out,
+                     int *tix_out, uint8_t *idx, int *quantized) {
   size_t npix = (size_t)w * h;
   int has_t = 0;
   for (size_t i = 0; i < npix; i++)
@@ -1110,13 +1110,15 @@ static int palettize(const uint8_t *rgba, uint32_t w, uint32_t h,
     nc = k;
     cols_to_pal(cols, nc, pal);
     npal = nc;
-    if (has_t) {
+    if (has_t || (reserve_t && nc < 256)) {
       tix = npal;
       pal[npal * 3] = pal[npal * 3 + 1] = pal[npal * 3 + 2] = 0;
       npal++;
     }
     map_exact(rgba, npix, cols, nc, tix, idx);
   } else {
+    has_t |= reserve_t;
+    if (quantized) *quantized = 1;
     int maxc = has_t ? 255 : 256;
     npal = quantize(rgba, npix, maxc, pal);
     if (npal < 0) return PD_ERR_NOMEM;
@@ -1152,7 +1154,9 @@ int pd_gif_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
   uint8_t pal[768];
   int npal = 0, tix = -1;
   if (!idx) err = PD_ERR_NOMEM;
-  else err = palettize(rgba.pixels, w, h, o->quality, pal, &npal, &tix, idx);
+  else
+    err = palettize(rgba.pixels, w, h, o->quality, 0, pal, &npal, &tix, idx,
+                    NULL);
   if (!err)
     err = write_gif(out, w, h, pal, npal, tix, idx, o->effort, o->threads);
   free(idx);
@@ -1166,7 +1170,8 @@ typedef struct {
   uint32_t delay; /* centiseconds */
   int dispose;
   uint8_t *rgba; /* rect pixels; alpha 0 keeps what is underneath */
-  int npal, tix, local;
+  uint8_t *idx;
+  int npal, tix, local, quantized;
   uint8_t pal[768];
   pd_buf enc;
   int err;
@@ -1175,36 +1180,95 @@ typedef struct {
 typedef struct {
   anim_frame *f;
   const uint32_t *gcols;
+  uint8_t gpal[768];
   int gnc, gtix, quality, effort, threads;
 } anim_ctx;
 
-static void anim_encode_frame(void *vctx, int i) {
+static void anim_palettize(void *vctx, int i) {
   anim_ctx *c = (anim_ctx *)vctx;
   anim_frame *f = &c->f[i];
   size_t npix = (size_t)f->r[2] * f->r[3];
-  uint8_t *idx = (uint8_t *)malloc(npix);
-  if (!idx) {
+  if (!(f->idx = (uint8_t *)malloc(npix))) {
     f->err = PD_ERR_NOMEM;
     return;
   }
   if (c->gcols) {
-    map_exact(f->rgba, npix, c->gcols, c->gnc, c->gtix, idx);
+    map_exact(f->rgba, npix, c->gcols, c->gnc, c->gtix, f->idx);
     f->npal = c->gnc + (c->gtix >= 0);
     f->tix = c->gtix;
-  } else {
-    f->local = 1;
-    f->err = palettize(f->rgba, f->r[2], f->r[3], c->quality, f->pal, &f->npal,
-                       &f->tix, idx);
+    return;
   }
-  if (!f->err) {
-    int bits = 1;
-    while ((1 << bits) < f->npal) bits++;
-    int mcs = bits < 2 ? 2 : bits;
-    f->err = pd_buf_u8(&f->enc, (uint8_t)mcs);
-    if (!f->err)
-      f->err = best_lzw(idx, npix, mcs, c->effort, c->threads, &f->enc);
+  f->local = 1;
+  f->err = palettize(f->rgba, f->r[2], f->r[3], c->quality, 1, f->pal,
+                     &f->npal, &f->tix, f->idx, &f->quantized);
+}
+
+static void anim_lzw(void *vctx, int i) {
+  anim_ctx *c = (anim_ctx *)vctx;
+  anim_frame *f = &c->f[i];
+  int bits = 1;
+  while ((1 << bits) < f->npal) bits++;
+  int mcs = bits < 2 ? 2 : bits;
+  f->err = pd_buf_u8(&f->enc, (uint8_t)mcs);
+  if (!f->err)
+    f->err = best_lzw(f->idx, (size_t)f->r[2] * f->r[3], mcs, c->effort,
+                      c->threads, &f->enc);
+}
+
+/* Crops a frame to the pixels it draws; dispose 2 needs its full rect. */
+static void shrink_frame(anim_frame *f) {
+  if (f->dispose == 2 || f->tix < 0) return;
+  uint32_t w = f->r[2], h = f->r[3], x0 = w, y0 = h, x1 = 0, y1 = 0;
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++)
+      if (f->idx[(size_t)y * w + x] != f->tix) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+  if (x0 > x1) x0 = x1 = y0 = y1 = 0;
+  uint32_t nw = x1 - x0 + 1, nh = y1 - y0 + 1;
+  if (nw == w && nh == h) return;
+  for (uint32_t y = 0; y < nh; y++)
+    memmove(f->idx + (size_t)y * nw, f->idx + (size_t)(y0 + y) * w + x0, nw);
+  f->r[0] += x0;
+  f->r[1] += y0;
+  f->r[2] = nw;
+  f->r[3] = nh;
+}
+
+/* Replays frames as a viewer would and turns pixels that would not change
+ * the screen, or stay within tol of the source, into transparent keeps. */
+static int refine_keeps(anim_ctx *c, int nfr, uint32_t cw, uint32_t ch,
+                        int tol) {
+  uint8_t *disp = (uint8_t *)calloc((size_t)cw * ch, 4);
+  if (!disp) return PD_ERR_NOMEM;
+  for (int i = 0; i < nfr; i++) {
+    anim_frame *f = &c->f[i];
+    const uint8_t *pal = f->local ? f->pal : c->gpal;
+    for (uint32_t y = 0; y < f->r[3]; y++)
+      for (uint32_t x = 0; x < f->r[2]; x++) {
+        size_t k = (size_t)y * f->r[2] + x;
+        int v = f->idx[k];
+        if (v == f->tix) continue;
+        uint8_t *d = disp + ((size_t)(f->r[1] + y) * cw + f->r[0] + x) * 4;
+        const uint8_t *p = pal + v * 3, *s = f->rgba + k * 4;
+        int keep = f->tix >= 0 && d[3], t = f->quantized ? tol : -1;
+        for (int ch3 = 0; keep && ch3 < 3; ch3++)
+          keep = d[ch3] == p[ch3] || abs(d[ch3] - s[ch3]) <= t;
+        if (keep) {
+          f->idx[k] = (uint8_t)f->tix;
+          continue;
+        }
+        memcpy(d, p, 3);
+        d[3] = 255;
+      }
+    if (f->dispose == 2) clear_rect(disp, cw, ch, f->r);
+    shrink_frame(f);
   }
-  free(idx);
+  free(disp);
+  return PD_OK;
 }
 
 static int px_eq(const uint8_t *a, const uint8_t *b) {
@@ -1427,9 +1491,25 @@ int pd_gif_encode_anim(const pd_anim *a, const pd_options *o, pd_buf *out) {
     gnc = add_colors(fr[i].rgba, n, gcols, gnc);
   }
   int gtix = gnc >= 0 && has_t ? gnc : -1;
-  anim_ctx ctx = {fr, gnc >= 0 ? gcols : NULL, gnc, gtix, o->quality,
-                  o->effort, nfr == 1 ? o->threads : 1};
-  pd_parallel_for(nfr, o->threads, anim_encode_frame, &ctx);
+  anim_ctx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.f = fr;
+  ctx.gcols = gnc >= 0 ? gcols : NULL;
+  ctx.gnc = gnc;
+  ctx.gtix = gtix;
+  ctx.quality = o->quality;
+  ctx.effort = o->effort;
+  ctx.threads = nfr == 1 ? o->threads : 1;
+  if (gnc > 0) cols_to_pal(gcols, gnc, ctx.gpal);
+  pd_parallel_for(nfr, o->threads, anim_palettize, &ctx);
+  for (int i = 0; i < nfr; i++)
+    if (fr[i].err) {
+      err = fr[i].err;
+      goto done;
+    }
+  int q = o->quality < 1 ? 1 : o->quality > 100 ? 100 : o->quality;
+  if ((err = refine_keeps(&ctx, nfr, cw, ch, (100 - q) / 2))) goto done;
+  pd_parallel_for(nfr, o->threads, anim_lzw, &ctx);
   for (int i = 0; i < nfr; i++)
     if (fr[i].err) {
       err = fr[i].err;
@@ -1443,6 +1523,7 @@ done:
   free(cur);
   for (int i = 0; i < nfr; i++) {
     free(fr[i].rgba);
+    free(fr[i].idx);
     pd_buf_free(&fr[i].enc);
   }
   free(fr);

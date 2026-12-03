@@ -532,6 +532,18 @@ static void encode_tests(void) {
   }
   ll.effort = 9;
   roundtrip(OUT "w_minsize.webp", "w_minsize_e9", PD_FMT_WEBP, 0, &ll);
+  /* per-frame JPEG noise over a still background, as in screen captures */
+  if (!sh("for i in 0 1 2 3 4 5; do magick " OUT "f2.png -resize 400%% -fill "
+          "red -draw \"circle $((40+i*30)),60 $((55+i*30)),60\" -quality 70 "
+          "JPG:- | magick - PNG24:" OUT "vn-$i.png; done && img2webp "
+          "-lossless -d 80 " OUT "vn-?.png -o " OUT "noisy.webp >/dev/null "
+          "2>&1")) {
+    pd_options q40;
+    pd_options_default(&q40);
+    q40.quality = 40;
+    roundtrip(OUT "noisy.webp", "noisy_q90", PD_FMT_GIF, 34, NULL);
+    roundtrip(OUT "noisy.webp", "noisy_q40", PD_FMT_GIF, 34, &q40);
+  }
 }
 
 /* Decodes x and y as animations and compares every frame. */
@@ -610,7 +622,9 @@ int main(int argc, char **argv) {
     int m = x.width == y.width && x.height == y.height
                 ? rgba_diff(x.pixels, y.pixels, (size_t)x.width * x.height)
                 : -1;
-    printf("maxdiff %d\n", m);
+    printf("maxdiff %d psnr %.2f\n", m,
+           m < 0 ? 0 : rgba_psnr(x.pixels, y.pixels,
+                                 (size_t)x.width * x.height));
     pd_image_free(&x);
     pd_image_free(&y);
     return 0;
