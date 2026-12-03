@@ -29,6 +29,29 @@ export interface Image {
   icc?: Buffer;
 }
 
+export interface Frame extends Image {
+  /** milliseconds */
+  duration: number;
+}
+
+export interface Animation {
+  width: number;
+  height: number;
+  /** total plays, 0 = forever */
+  loop: number;
+  frames: Frame[];
+  icc?: Buffer;
+}
+
+/** Frames must all be width x height; duration defaults to 100 ms. */
+export interface AnimationInput {
+  width?: number;
+  height?: number;
+  loop?: number;
+  frames: (Image & { duration?: number })[];
+  icc?: Buffer | Uint8Array;
+}
+
 type Input = Buffer | Uint8Array | ArrayBuffer;
 
 export const version: string;
@@ -39,6 +62,10 @@ export function decode(input: Input): Promise<Image>;
 export function decodeSync(input: Input): Image;
 export function encode(img: Image, format: Format, opts?: Options): Promise<Buffer>;
 export function encodeSync(img: Image, format: Format, opts?: Options): Buffer;
+export function decodeAnimation(input: Input): Promise<Animation>;
+export function decodeAnimationSync(input: Input): Animation;
+export function encodeAnimation(anim: AnimationInput, format: Format, opts?: Options): Promise<Buffer>;
+export function encodeAnimationSync(anim: AnimationInput, format: Format, opts?: Options): Buffer;
 export function convert(input: Input, format: Format, opts?: Options): Promise<Buffer>;
 export function convertSync(input: Input, format: Format, opts?: Options): Buffer;
 export function optimize(input: Input, opts?: Options): Promise<Buffer>;

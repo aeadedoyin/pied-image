@@ -3,7 +3,9 @@
 const fs = require('fs');
 const path = require('path');
 
-const OP = { decode: 0, encode: 1, convert: 2, optimize: 3 };
+const OP = {
+  decode: 0, encode: 1, convert: 2, optimize: 3, decodeAnim: 4, encodeAnim: 5,
+};
 
 function load() {
   const tried = [];
@@ -57,6 +59,15 @@ module.exports = {
   encode: (img, format, opts) => native.run(OP.encode, img, fmtOf(format), opts),
   encodeSync: (img, format, opts) =>
     native.runSync(OP.encode, img, fmtOf(format), opts),
+
+  /** Every frame, composited to full size. Stills give one frame. */
+  decodeAnimation: (buf) => native.run(OP.decodeAnim, bytes(buf)),
+  decodeAnimationSync: (buf) => native.runSync(OP.decodeAnim, bytes(buf)),
+
+  encodeAnimation: (anim, format, opts) =>
+    native.run(OP.encodeAnim, anim, fmtOf(format), opts),
+  encodeAnimationSync: (anim, format, opts) =>
+    native.runSync(OP.encodeAnim, anim, fmtOf(format), opts),
 
   convert: (buf, format, opts) =>
     native.run(OP.convert, bytes(buf), fmtOf(format), opts),

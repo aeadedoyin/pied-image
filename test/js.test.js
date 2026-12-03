@@ -57,6 +57,31 @@ function synth() {
   const after = res.reduce((a, b) => a + (b instanceof Error ? 0 : b.length), 0);
   assert.ok(res.every((r) => !(r instanceof Error)));
 
+  const frames = [0, 1, 2, 3].map((k) => {
+    const data = Buffer.alloc(48 * 32 * 4);
+    for (let y = 4; y < 20; y++)
+      for (let x = 6 * k; x < 6 * k + 12; x++)
+        data.set([40 * k, 200, x * 5, 255], (y * 48 + x) * 4);
+    return { width: 48, height: 32, channels: 4, depth: 8, data, duration: 40 + 20 * k };
+  });
+  for (const fmt of ['gif', 'webp']) {
+    const enc = await pied.encodeAnimation({ loop: 3, frames }, fmt, { lossless: true });
+    assert.strictEqual(pied.detect(enc), fmt);
+    const back = await pied.decodeAnimation(enc);
+    assert.strictEqual(back.loop, 3, `${fmt} loop`);
+    assert.strictEqual(back.frames.length, 4, `${fmt} frame count`);
+    back.frames.forEach((f, i) => {
+      assert.ok(f.data.equals(frames[i].data), `${fmt} frame ${i}`);
+      assert.strictEqual(f.duration, frames[i].duration, `${fmt} duration ${i}`);
+    });
+    assert.strictEqual(pied.decodeAnimationSync(enc).frames.length, 4);
+    const other = pied.convertSync(enc, fmt === 'gif' ? 'webp' : 'gif');
+    assert.strictEqual(pied.decodeAnimationSync(other).frames.length, 4, `${fmt} convert keeps frames`);
+    assert.strictEqual(pied.detect(pied.encodeSync(back.frames[1], 'png')), 'png');
+  }
+  assert.strictEqual(pied.decodeAnimationSync(src).frames.length, 1);
+  assert.throws(() => pied.encodeAnimationSync({ frames: [frames[0], img] }, 'gif'));
+
   let threw = false;
   try { await pied.decode(Buffer.from('not an image')); } catch { threw = true; }
   assert.ok(threw, 'bad input rejects');

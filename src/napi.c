@@ -63,7 +63,14 @@ extern int napi_create_reference(napi_env, napi_value, uint32_t, napi_ref *);
 extern int napi_delete_reference(napi_env, napi_ref);
 extern int napi_get_undefined(napi_env, napi_value *);
 
-enum { OP_DECODE, OP_ENCODE, OP_CONVERT, OP_OPTIMIZE };
+enum {
+  OP_DECODE,
+  OP_ENCODE,
+  OP_CONVERT,
+  OP_OPTIMIZE,
+  OP_DECODE_ANIM,
+  OP_ENCODE_ANIM
+};
 
 static int get_bytes(napi_env env, napi_value v, const uint8_t **p,
                      size_t *n) {
@@ -167,6 +174,33 @@ static napi_value image_object(napi_env env, pd_image *img) {
   return o;
 }
 
+static napi_value anim_object(napi_env env, pd_anim *a) {
+  napi_value o, v, frames;
+  napi_create_object(env, &o);
+  napi_create_uint32(env, a->width, &v);
+  napi_set_named_property(env, o, "width", v);
+  napi_create_uint32(env, a->height, &v);
+  napi_set_named_property(env, o, "height", v);
+  napi_create_uint32(env, a->loop, &v);
+  napi_set_named_property(env, o, "loop", v);
+  if (a->icc_len) {
+    napi_set_named_property(env, o, "icc",
+                            give_buffer(env, a->icc, a->icc_len));
+    a->icc = NULL;
+    a->icc_len = 0;
+  }
+  napi_create_array_with_length(env, a->count, &frames);
+  for (uint32_t i = 0; i < a->count; i++) {
+    napi_value f = image_object(env, &a->frames[i].image);
+    napi_create_uint32(env, a->frames[i].duration, &v);
+    napi_set_named_property(env, f, "duration", v);
+    napi_set_element(env, frames, i, f);
+  }
+  napi_set_named_property(env, o, "frames", frames);
+  pd_anim_free(a);
+  return o;
+}
+
 static int read_image(napi_env env, napi_value v, pd_image *img) {
   memset(img, 0, sizeof(*img));
   int t;
@@ -193,6 +227,54 @@ static int read_image(napi_env env, napi_value v, pd_image *img) {
   return PD_OK;
 }
 
+/* Frames borrow the JS buffers; free only a->frames afterwards. */
+static int read_anim(napi_env env, napi_value v, pd_anim *a) {
+  memset(a, 0, sizeof(*a));
+  napi_value frames, f;
+  bool isarr = false;
+  uint32_t n = 0;
+  int t;
+  if (napi_typeof(env, v, &t) || t != NAPI_OBJECT ||
+      napi_get_named_property(env, v, "frames", &frames) ||
+      napi_is_array(env, frames, &isarr) || !isarr ||
+      napi_get_array_length(env, frames, &n) || !n)
+    return PD_ERR_ARG;
+  a->frames = (pd_frame *)calloc(n, sizeof(pd_frame));
+  if (!a->frames) return PD_ERR_NOMEM;
+  a->count = n;
+  for (uint32_t i = 0; i < n; i++) {
+    int dur = 100;
+    if (napi_get_element(env, frames, i, &f) ||
+        read_image(env, f, &a->frames[i].image))
+      return PD_ERR_ARG;
+    get_int(env, f, "duration", &dur);
+    a->frames[i].duration = dur < 0 ? 0 : (uint32_t)dur;
+  }
+  int w = (int)a->frames[0].image.width, h = (int)a->frames[0].image.height;
+  int loop = 0;
+  get_int(env, v, "width", &w);
+  get_int(env, v, "height", &h);
+  get_int(env, v, "loop", &loop);
+  a->width = (uint32_t)w;
+  a->height = (uint32_t)h;
+  a->loop = loop < 0 ? 0 : (uint32_t)loop;
+  for (uint32_t i = 0; i < n; i++)
+    if (a->frames[i].image.width != a->width ||
+        a->frames[i].image.height != a->height)
+      return PD_ERR_ARG;
+  napi_value icc;
+  bool has = false;
+  const uint8_t *p;
+  size_t len;
+  if (!napi_has_named_property(env, v, "icc", &has) && has &&
+      !napi_get_named_property(env, v, "icc", &icc) &&
+      get_bytes(env, icc, &p, &len)) {
+    a->icc = (uint8_t *)p;
+    a->icc_len = len;
+  }
+  return PD_OK;
+}
+
 typedef struct {
   napi_ref ref;
   const uint8_t *in;
@@ -201,8 +283,18 @@ typedef struct {
   uint8_t *out;
   size_t outlen;
   pd_image img;
+  pd_anim anim;
   int err;
 } item;
+
+static void item_free(int op, item *it) {
+  free(it->out);
+  it->out = NULL;
+  pd_image_free(&it->img);
+  if (op == OP_ENCODE_ANIM) free(it->anim.frames);
+  else pd_anim_free(&it->anim);
+  memset(&it->anim, 0, sizeof(it->anim));
+}
 
 typedef struct {
   napi_async_work work;
@@ -226,6 +318,13 @@ static void run_item(void *ctx, int i) {
   case OP_CONVERT:
     it->err = pd_convert(it->in, it->inlen, j->fmt, &j->opt, &it->out,
                          &it->outlen);
+    break;
+  case OP_DECODE_ANIM:
+    it->err = pd_decode_anim(it->in, it->inlen, &it->anim);
+    break;
+  case OP_ENCODE_ANIM:
+    it->err = pd_encode_anim(&it->anim, j->fmt, &j->opt, &it->out,
+                             &it->outlen);
     break;
   default:
     it->err = pd_optimize(it->in, it->inlen, &j->opt, &it->out, &it->outlen);
@@ -258,6 +357,7 @@ static napi_value make_error(napi_env env, int err, int index) {
 
 static napi_value item_result(napi_env env, ajob *j, item *it) {
   if (j->op == OP_DECODE) return image_object(env, &it->img);
+  if (j->op == OP_DECODE_ANIM) return anim_object(env, &it->anim);
   napi_value b = give_buffer(env, it->out, it->outlen);
   it->out = NULL;
   return b;
@@ -285,8 +385,7 @@ static void done_cb(napi_env env, int status, void *data) {
   }
   for (int i = 0; i < j->n; i++) {
     if (j->items[i].ref) napi_delete_reference(env, j->items[i].ref);
-    free(j->items[i].out);
-    pd_image_free(&j->items[i].img);
+    item_free(j->op, &j->items[i]);
   }
   napi_delete_async_work(env, j->work);
   free(j->items);
@@ -323,7 +422,8 @@ static napi_value js_run(napi_env env, napi_callback_info info) {
     napi_throw_error(env, NULL, "pied: out of memory");
     return NULL;
   }
-  if ((op == OP_ENCODE || op == OP_CONVERT) && j->fmt == PD_FMT_UNKNOWN) {
+  int needs_fmt = op == OP_ENCODE || op == OP_CONVERT || op == OP_ENCODE_ANIM;
+  if (needs_fmt && j->fmt == PD_FMT_UNKNOWN) {
     free(j->items);
     free(j);
     napi_throw_error(env, NULL, "pied: unknown output format");
@@ -339,18 +439,25 @@ static napi_value js_run(napi_env env, napi_callback_info info) {
       ok = !read_image(env, v, &it->src) &&
            !napi_get_named_property(env, v, "data", &data) &&
            !napi_create_reference(env, data, 1, &it->ref);
+    } else if (op == OP_ENCODE_ANIM) {
+      ok = !read_anim(env, v, &it->anim) &&
+           !napi_create_reference(env, v, 1, &it->ref);
     } else {
       ok = get_bytes(env, v, &it->in, &it->inlen) &&
            !napi_create_reference(env, v, 1, &it->ref);
     }
     if (!ok) {
-      for (uint32_t k = 0; k <= i; k++)
+      for (uint32_t k = 0; k <= i; k++) {
         if (j->items[k].ref) napi_delete_reference(env, j->items[k].ref);
+        item_free(op, &j->items[k]);
+      }
       free(j->items);
       free(j);
       napi_throw_error(env, NULL,
                        op == OP_ENCODE
                            ? "pied: expected {width,height,channels,depth,data}"
+                       : op == OP_ENCODE_ANIM
+                           ? "pied: expected {frames: [image...]} of one size"
                            : "pied: expected a Buffer or Uint8Array");
       return NULL;
     }
@@ -382,24 +489,30 @@ static napi_value js_run_sync(napi_env env, napi_callback_info info) {
   j.items = &it;
   j.fmt = argc > 2 ? read_fmt(env, argv[2]) : PD_FMT_UNKNOWN;
   read_opts(env, argc > 3 ? argv[3] : NULL, &j.opt);
-  int ok = op == OP_ENCODE ? !read_image(env, argv[1], &it.src)
-                           : get_bytes(env, argv[1], &it.in, &it.inlen);
-  if (!ok) {
-    napi_throw_error(env, NULL, "pied: bad input");
-    return NULL;
-  }
-  if ((op == OP_ENCODE || op == OP_CONVERT) && j.fmt == PD_FMT_UNKNOWN) {
-    napi_throw_error(env, NULL, "pied: unknown output format");
+  int ok = op == OP_ENCODE        ? !read_image(env, argv[1], &it.src)
+           : op == OP_ENCODE_ANIM ? !read_anim(env, argv[1], &it.anim)
+                                  : get_bytes(env, argv[1], &it.in, &it.inlen);
+  int needs_fmt = op == OP_ENCODE || op == OP_CONVERT || op == OP_ENCODE_ANIM;
+  const char *bad = !ok ? "pied: bad input"
+                    : needs_fmt && j.fmt == PD_FMT_UNKNOWN
+                        ? "pied: unknown output format"
+                        : NULL;
+  if (bad) {
+    item_free(op, &it);
+    napi_throw_error(env, NULL, bad);
     return NULL;
   }
   run_item(&j, 0);
   if (it.err) {
     char msg[96];
     snprintf(msg, sizeof(msg), "pied: %s", pd_strerror(it.err));
+    item_free(op, &it);
     napi_throw_error(env, NULL, msg);
     return NULL;
   }
-  return item_result(env, &j, &it);
+  napi_value res = item_result(env, &j, &it);
+  item_free(op, &it);
+  return res;
 }
 
 static napi_value js_detect(napi_env env, napi_callback_info info) {
