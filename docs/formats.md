@@ -2,7 +2,7 @@
 
 | Format | Decode | Encode | Lossless optimize |
 |---|---|---|---|
-| PNG / APNG | all depths, interlaced, tRNS, iCCP | palette, depth and color reduction, 8 filter strategies, zopfli-class deflate | yes, APNG frames kept |
+| PNG / APNG | all depths, interlaced, tRNS, iCCP, every APNG frame | palette, depth and color reduction, 8 filter strategies, zopfli-class deflate, animated | yes, APNG frames kept |
 | JPEG | baseline, progressive, CMYK/YCCK, any subsampling | baseline or progressive, optimal Huffman | yes |
 | WebP | lossless, lossy, alpha, every animation frame | lossy (default) or lossless, animated | by re-encoding; lossless stays lossless |
 | HEIC / HEIF | HEVC Main, Main10 and 12-bit, grids, alpha, rotation, ICC | no | no |
@@ -12,18 +12,19 @@
 | PIED | yes | yes | n/a |
 
 Not supported yet: JPEG XL, HEIC encoding, AVIF above 16384 pixels per side or
-above 8 bits, TIFF CMYK/YCbCr/float/BigTIFF, and decoding or converting every
-frame of an APNG (`optimize` keeps them).
+above 8 bits, and TIFF CMYK/YCbCr/float/BigTIFF.
 
 ## Animation
 
-- Converting between GIF and WebP keeps every frame, its timing and the loop
-  count. Any other output format gets the first frame.
+- Converting between GIF, WebP and APNG keeps every frame, its timing and
+  the loop count. Any other output format gets the first frame.
 - Frames are decoded as full canvas-sized pictures, composited the way
   browsers do: the canvas starts transparent, and a first frame marked
   "restore previous" clears back to transparent.
 - Encoders store only the part of each frame that changed. Identical frames
   in a row merge into one longer frame.
-- GIF alpha is on or off, cut at 50%. GIF timing is in 10 ms steps.
+- GIF alpha is on or off, cut at 50%. GIF timing is in 10 ms steps. At lower
+  quality, GIF frames also skip pixels within a small color distance of what
+  is already on screen.
 - A WebP's background color is ignored, as in browsers.
 

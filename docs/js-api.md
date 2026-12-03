@@ -16,7 +16,7 @@ const webpAnim = await pied.encodeAnimation(anim, 'webp', { lossless: true });
 Async calls run off the JS thread. The `*Many` calls fan out across all cores
 inside one native call, so they are not limited to libuv's four worker threads.
 `loop` is the total number of plays, 0 meaning forever. `convert` keeps every
-frame when going between GIF and WebP.
+frame when going between GIF, WebP and APNG.
 
 `decode`, `encode`, `convert`, `optimize`, `decodeAnimation` and
 `encodeAnimation` also have `*Sync` forms, and
