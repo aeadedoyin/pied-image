@@ -19,6 +19,8 @@ dedicated tool for each format. Sizes are totals over a small corpus.
 At equal file size, pied's lossy JPEG (progressive with trellis quantization)
 is 0.25 dB sharper than mozjpeg on average and 1.4 to 2 dB sharper than
 libjpeg-turbo at typical web sizes, while encoding 3x faster than mozjpeg. Its
-lossy WebP is within 0.1 dB of libwebp. For PNG, effort 9 ties oxipng; the
-default effort is 2% bigger than oxipng and 2.7x faster.
+lossy WebP is 0.4 dB sharper (RGB PSNR) than libwebp's default, which sharp
+uses, and 0.3 dB sharper than its slowest method, mostly from RGB-aware chroma
+downsampling; libwebp keeps a slight edge in luma SSIM. For PNG, effort 9 ties
+oxipng; the default effort is 2% bigger than oxipng and 2.7x faster.
 
