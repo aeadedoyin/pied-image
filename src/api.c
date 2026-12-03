@@ -133,6 +133,7 @@ int pd_decode_anim(const uint8_t *d, size_t n, pd_anim *out) {
   pd_format f = pd_detect(d, n);
   if (f == PD_FMT_GIF) return pd_gif_decode_anim(d, n, out);
   if (f == PD_FMT_WEBP) return pd_webp_decode_anim(d, n, out);
+  if (f == PD_FMT_PNG) return pd_png_decode_anim(d, n, out);
   if (!codecs[f].dec) return PD_ERR_UNSUPPORTED;
   pd_image img;
   int err = codecs[f].dec(d, n, &img);
@@ -217,8 +218,8 @@ int pd_optimize(const uint8_t *d, size_t n, const pd_options *o,
 int pd_convert(const uint8_t *d, size_t n, pd_format f, const pd_options *o,
                uint8_t **out, size_t *len) {
   pd_format src = pd_detect(d, n);
-  if ((src == PD_FMT_GIF || src == PD_FMT_WEBP) &&
-      (f == PD_FMT_GIF || f == PD_FMT_WEBP)) {
+  int src_anim = src == PD_FMT_GIF || src == PD_FMT_WEBP || src == PD_FMT_PNG;
+  if (src_anim && (f == PD_FMT_GIF || f == PD_FMT_WEBP)) {
     pd_anim a;
     int err = pd_decode_anim(d, n, &a);
     if (err) return err;

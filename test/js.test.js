@@ -79,7 +79,8 @@ function synth() {
     assert.strictEqual(pied.decodeAnimationSync(other).frames.length, 4, `${fmt} convert keeps frames`);
     assert.strictEqual(pied.detect(pied.encodeSync(back.frames[1], 'png')), 'png');
   }
-  assert.strictEqual(pied.decodeAnimationSync(src).frames.length, 1);
+  const still = pied.encodeSync({ width: 2, height: 2, channels: 3, depth: 8, data: Buffer.alloc(12) }, 'png');
+  assert.strictEqual(pied.decodeAnimationSync(still).frames.length, 1);
   assert.throws(() => pied.encodeAnimationSync({ frames: [frames[0], img] }, 'gif'));
 
   let threw = false;

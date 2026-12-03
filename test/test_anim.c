@@ -311,6 +311,29 @@ static void webp_decode_tests(void) {
   free(d);
 }
 
+static void apng_tests(void) {
+  sh("cd " OUT " && ffmpeg -v error -y -i a_opt.gif -plays 2 -f apng ff_opt.png"
+     " && ffmpeg -v error -y -i a_bg.gif -f apng ff_bg.png && magick "
+     "a_prev.gif APNG:im_prev.png && magick a_bg.gif APNG:im_bg.png");
+  static const char *files[] = {OUT "ff_opt.png", OUT "ff_bg.png",
+                                OUT "im_prev.png", OUT "im_bg.png",
+                                "test/out/png/anim.png"};
+  for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+    cmp_coalesce(files[i], 0, 1);
+  size_t n;
+  uint8_t *d = read_file(OUT "ff_opt.png", &n);
+  pd_anim a;
+  if (d && !pd_decode_anim(d, n, &a)) {
+    check(a.loop == 2 && a.frames[0].duration == 50,
+          "apng plays and delay (loop %u, %u ms)", a.loop,
+          a.frames[0].duration);
+    pd_anim_free(&a);
+  }
+  free(d);
+  fuzz(OUT "ff_opt.png", 2000);
+  fuzz(OUT "im_prev.png", 2000);
+}
+
 static void gif_decode_tests(void) {
   static const char *files[] = {
       OUT "a_prev.gif", OUT "a_bg.gif", OUT "a_opt.gif", OUT "a_il.gif",
@@ -388,7 +411,7 @@ static void binarize(uint8_t *p, size_t npix) {
 static void roundtrip(const char *src, const char *name, pd_format fmt,
                       double min_psnr, const pd_options *o) {
   const int gif = fmt == PD_FMT_GIF;
-  const char *ext = gif ? "gif" : "webp";
+  const char *ext = gif ? "gif" : fmt == PD_FMT_PNG ? "png" : "webp";
   size_t n;
   uint8_t *d = read_file(src, &n);
   pd_anim a, b;
@@ -580,9 +603,11 @@ static void api_tests(void) {
     pd_format to;
     uint32_t frames;
   } conv[] = {{OUT "a_opt.gif", PD_FMT_WEBP, 4},
+              {OUT "ff_opt.png", PD_FMT_GIF, 4},
+              {OUT "ff_opt.png", PD_FMT_WEBP, 4},
               {OUT "w_opt_lossy.webp", PD_FMT_GIF, 4},
               {OUT "w_img2webp.webp", PD_FMT_WEBP, 3},
-              {OUT "a_prev.gif", PD_FMT_PNG, 1}};
+              {OUT "a_prev.gif", PD_FMT_JPEG, 1}};
   for (size_t i = 0; i < sizeof(conv) / sizeof(conv[0]); i++) {
     size_t n, on;
     uint8_t *d = read_file(conv[i].file, &n), *o;
@@ -639,6 +664,7 @@ int main(int argc, char **argv) {
     fuzz(OUT "a_opt.gif", 3000);
     fuzz(OUT "a_prev.gif", 3000);
   }
+  if (argc < 2 || !strcmp(argv[1], "apng")) apng_tests();
   if (argc < 2 || !strcmp(argv[1], "enc")) encode_tests();
   if (argc < 2 || !strcmp(argv[1], "api")) api_tests();
   if (argc < 2 || !strcmp(argv[1], "webp")) {

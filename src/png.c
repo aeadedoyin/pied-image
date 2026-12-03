@@ -217,6 +217,15 @@ static void expand_row(const png_info *pi, const uint8_t *row, uint32_t w,
   }
 }
 
+/* Inflated iCCP payload; nonzero when absent or damaged. */
+static int png_icc(const png_info *pi, pd_buf *icc) {
+  if (!pi->iccp) return 1;
+  const uint8_t *c = pi->iccp, *e = pi->iccp + pi->iccp_len;
+  while (c < e && *c) c++;
+  if (c + 2 > e || c[1] != 0) return 1;
+  return pd_inflate(c + 2, (size_t)(e - c - 2), icc, 1);
+}
+
 static int decode_info(png_info *pi, pd_image *img) {
   int outc, outd = pi->bd == 16 ? 16 : 8;
   switch (pi->ct) {
@@ -303,16 +312,9 @@ static int decode_info(png_info *pi, pd_image *img) {
     pd_image_free(img);
     return err;
   }
-  if (pi->iccp) {
-    const uint8_t *c = pi->iccp, *e = pi->iccp + pi->iccp_len;
-    while (c < e && *c) c++;
-    if (c + 2 <= e && c[1] == 0) {
-      pd_buf icc = {0};
-      if (!pd_inflate(c + 2, (size_t)(e - c - 2), &icc, 1))
-        pd_image_set_icc(img, icc.p, icc.n);
-      pd_buf_free(&icc);
-    }
-  }
+  pd_buf icc = {0};
+  if (!png_icc(pi, &icc)) pd_image_set_icc(img, icc.p, icc.n);
+  pd_buf_free(&icc);
   return PD_OK;
 }
 
@@ -1242,5 +1244,160 @@ int pd_png_optimize(const uint8_t *d, size_t n, const pd_options *o,
     err = pd_buf_put(out, d, n);
   }
   pd_buf_free(&tmp);
+  return err;
+}
+
+/* Non-premultiplied src-over, rounded; exact at alpha 0 and 255. */
+static void blend_over(uint8_t *d, const uint8_t *s) {
+  uint32_t sa = s[3], da = d[3];
+  if (sa == 255 || !da) {
+    if (sa) memcpy(d, s, 4);
+    else memset(d, 0, 4);
+    return;
+  }
+  if (!sa) return;
+  uint32_t dfa = da * (255 - sa), a255 = sa * 255 + dfa;
+  for (int c = 0; c < 3; c++)
+    d[c] = (uint8_t)((s[c] * sa * 255 + d[c] * dfa + a255 / 2) / a255);
+  d[3] = (uint8_t)((a255 + 127) / 255);
+}
+
+typedef struct {
+  uint32_t r[4]; /* x, y, w, h */
+  uint32_t ms;
+  int dispose, blend;
+} apng_fctl;
+
+static int read_fctl(const uint8_t *c, uint32_t len, const png_info *pi,
+                     apng_fctl *f) {
+  if (len < 26) return PD_ERR_CORRUPT;
+  f->r[2] = pd_rd_be32(c + 4);
+  f->r[3] = pd_rd_be32(c + 8);
+  f->r[0] = pd_rd_be32(c + 12);
+  f->r[1] = pd_rd_be32(c + 16);
+  uint32_t num = pd_rd_be16(c + 20), den = pd_rd_be16(c + 22);
+  if (!den) den = 100;
+  f->ms = (num * 1000 + den / 2) / den;
+  f->dispose = c[24];
+  f->blend = c[25];
+  if (!f->r[2] || !f->r[3] || f->dispose > 2 || f->blend > 1 ||
+      (uint64_t)f->r[0] + f->r[2] > pi->w ||
+      (uint64_t)f->r[1] + f->r[3] > pi->h)
+    return PD_ERR_CORRUPT;
+  return PD_OK;
+}
+
+/* Decodes one frame's zlib data and composites it onto canvas. */
+static int apng_draw(const png_info *pi, const apng_fctl *f, pd_buf *z,
+                     uint8_t *canvas) {
+  png_info fi = *pi;
+  fi.w = f->r[2];
+  fi.h = f->r[3];
+  fi.iccp = NULL;
+  fi.idat = *z;
+  pd_image img, rgba;
+  int err = decode_info(&fi, &img);
+  if (err) return err;
+  err = pd_image_convert(&img, 4, 8, &rgba);
+  pd_image_free(&img);
+  if (err) return err;
+  for (uint32_t y = 0; y < f->r[3]; y++) {
+    uint8_t *d = canvas + ((size_t)(f->r[1] + y) * pi->w + f->r[0]) * 4;
+    const uint8_t *s = rgba.pixels + (size_t)y * f->r[2] * 4;
+    if (!f->blend)
+      memcpy(d, s, (size_t)f->r[2] * 4);
+    else
+      for (uint32_t x = 0; x < f->r[2]; x++) blend_over(d + x * 4, s + x * 4);
+  }
+  pd_image_free(&rgba);
+  return PD_OK;
+}
+
+static void apng_clear(uint8_t *canvas, uint32_t cw, const uint32_t *r) {
+  for (uint32_t y = 0; y < r[3]; y++)
+    memset(canvas + ((size_t)(r[1] + y) * cw + r[0]) * 4, 0,
+           (size_t)r[2] * 4);
+}
+
+typedef struct {
+  const png_info *pi;
+  uint8_t *canvas, *saved;
+  apng_fctl prev;
+  int nprev;
+} apng_dec;
+
+/* Returns 1 for a damaged frame, which ends the animation early. */
+static int apng_flush(apng_dec *g, apng_fctl *f, pd_buf *z, pd_anim *a) {
+  size_t bytes = (size_t)g->pi->w * g->pi->h * 4;
+  if (g->nprev && g->prev.dispose == 1)
+    apng_clear(g->canvas, g->pi->w, g->prev.r);
+  if (g->nprev && g->prev.dispose == 2) memcpy(g->canvas, g->saved, bytes);
+  if (f->dispose == 2 && !a->count) f->dispose = 1;
+  if (f->dispose == 2) {
+    if (!g->saved && !(g->saved = (uint8_t *)malloc(bytes)))
+      return PD_ERR_NOMEM;
+    memcpy(g->saved, g->canvas, bytes);
+  }
+  int err = apng_draw(g->pi, f, z, g->canvas);
+  if (err) return err == PD_ERR_NOMEM ? err : 1;
+  g->prev = *f;
+  g->nprev = 1;
+  return pd_anim_push(a, g->canvas, f->ms);
+}
+
+/* Frames before a damaged one are kept, like the GIF and WebP decoders. */
+int pd_png_decode_anim(const uint8_t *d, size_t n, pd_anim *out) {
+  memset(out, 0, sizeof(*out));
+  png_info pi;
+  int err = parse_png(d, n, &pi);
+  if (err || !pi.apng) {
+    pd_image img;
+    if (!err) err = decode_info(&pi, &img);
+    pd_buf_free(&pi.idat);
+    return err ? err : pd_anim_from_image(out, &img);
+  }
+  pd_buf_free(&pi.idat);
+  apng_dec g;
+  memset(&g, 0, sizeof(g));
+  g.pi = &pi;
+  if (!(g.canvas = (uint8_t *)calloc((size_t)pi.w * pi.h, 4)))
+    return PD_ERR_NOMEM;
+  out->width = pi.w;
+  out->height = pi.h;
+  pd_buf z = {0};
+  apng_fctl cur;
+  int have = 0;
+  for (size_t p = 8; !err && p + 12 <= n;) {
+    uint32_t len = pd_rd_be32(d + p), type = pd_rd_be32(d + p + 4);
+    if (len > n - p - 12) break;
+    const uint8_t *c = d + p + 8;
+    p += 12 + (size_t)len;
+    if (type == C_acTL && len >= 8) {
+      out->loop = pd_rd_be32(c + 4);
+    } else if (have && type == C_fdAT && len >= 4) {
+      err = pd_buf_put(&z, c + 4, len - 4);
+    } else if (have && type == C_IDAT && !out->count) {
+      err = pd_buf_put(&z, c, len);
+    } else if (type == C_fcTL || type == C_IEND) {
+      if (have && z.n && (err = apng_flush(&g, &cur, &z, out))) break;
+      z.n = 0;
+      have = type == C_fcTL && !read_fctl(c, len, &pi, &cur);
+      if (!have) break;
+    }
+  }
+  if (!err && have && z.n) err = apng_flush(&g, &cur, &z, out);
+  if (err == 1) err = PD_OK;
+  pd_buf_free(&z);
+  free(g.canvas);
+  free(g.saved);
+  if (!err && !out->count) err = PD_ERR_CORRUPT;
+  pd_buf icc = {0};
+  if (!err && !png_icc(&pi, &icc) && icc.n) {
+    out->icc = icc.p;
+    out->icc_len = icc.n;
+    icc.p = NULL;
+  }
+  pd_buf_free(&icc);
+  if (err) pd_anim_free(out);
   return err;
 }
