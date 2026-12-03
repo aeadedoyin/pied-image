@@ -5677,7 +5677,11 @@ static int venc_pick_filter(venc *E) {
   return bl;
 }
 
-static void venc_setq(vqm *Q, int qi, int uvdc) {
+/* Finer chroma steps than luma: RGB error is sensitive to chroma. */
+#define UV_DQ_DC (-6)
+#define UV_DQ_AC (-6)
+
+static void venc_setq(vqm *Q, int qi) {
   qi = qi < 0 ? 0 : qi > 127 ? 127 : qi;
   Q->qi = qi;
   Q->q[0][0] = dc_q[qi];
@@ -5685,8 +5689,8 @@ static void venc_setq(vqm *Q, int qi, int uvdc) {
   Q->q[1][0] = dc_q[qi] * 2;
   Q->q[1][1] = (ac_q[qi] * 101581) >> 16;
   if (Q->q[1][1] < 8) Q->q[1][1] = 8;
-  Q->q[2][0] = dc_q[qclip(qi + uvdc, 117)];
-  Q->q[2][1] = ac_q[qi];
+  Q->q[2][0] = dc_q[qclip(qi + UV_DQ_DC, 117)];
+  Q->q[2][1] = ac_q[qclip(qi + UV_DQ_AC, 127)];
   /* rounding offsets in 1/256 of the step */
   const int kb[2] = {110, 120};
   for (int t = 0; t < 3; t++)
@@ -5696,7 +5700,7 @@ static void venc_setq(vqm *Q, int qi, int uvdc) {
     }
   float qa = (float)Q->q[0][1];
   Q->lam16 = Q->lam4 = 0.02f * qa * qa;
-  Q->lamuv = 0.02f * (float)(Q->q[2][1] * Q->q[2][1]);
+  Q->lamuv = 0.0075f * (float)(Q->q[2][1] * Q->q[2][1]);
 }
 
 /* Spatial-activity segmentation: smooth areas get finer quantizers. */
@@ -5759,7 +5763,7 @@ static void venc_segments(venc *E, int quality) {
       alpha = 127.0 * (1.0 - 2.0 * (ctr[k] - lo) / (hi - lo));
     double expn = 1.0 - 0.9 * 0.5 / 128.0 * alpha;
     double c = pd_pow(cbase, expn);
-    venc_setq(&E->q[k], (int)(127.0 * (1.0 - c)), -2);
+    venc_setq(&E->q[k], (int)(127.0 * (1.0 - c)));
   }
   free(act);
 }
@@ -5861,8 +5865,9 @@ static int venc_write(venc *E, const uint8_t *upd, int level, pd_buf *out) {
   vbw_lit(&bw, 0, 1);
   vbw_lit(&bw, 0, 1);
   vbw_lit(&bw, 1, 1);
-  vbw_signed(&bw, -2, 4);
-  vbw_lit(&bw, 0, 1);
+  vbw_signed(&bw, UV_DQ_DC, 4);
+  vbw_lit(&bw, 1, 1);
+  vbw_signed(&bw, UV_DQ_AC, 4);
   vbw_lit(&bw, 0, 1);
   const uint8_t *pr = &E->prob[0][0][0][0];
   for (int i = 0; i < 1056; i++) {
