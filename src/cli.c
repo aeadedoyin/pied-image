@@ -92,7 +92,7 @@ typedef struct {
   double ms;
   int err;
   pd_format fmt;
-  uint32_t w, h, ch, depth;
+  uint32_t w, h, ch, depth, frames;
 } job;
 
 typedef struct {
@@ -110,13 +110,14 @@ static void run_job(void *vctx, int i) {
   j->fmt = pd_detect(d, n);
   double t0 = now();
   if (j->mode == M_INFO) {
-    pd_image img;
-    if (!(j->err = pd_decode(d, n, &img))) {
-      j->w = img.width;
-      j->h = img.height;
-      j->ch = img.channels;
-      j->depth = img.depth;
-      pd_image_free(&img);
+    pd_anim a;
+    if (!(j->err = pd_decode_anim(d, n, &a))) {
+      j->w = a.width;
+      j->h = a.height;
+      j->ch = a.frames[0].image.channels;
+      j->depth = a.frames[0].image.depth;
+      j->frames = a.count;
+      pd_anim_free(&a);
     }
   } else if (j->mode == M_OPTIMIZE) {
     j->err = pd_optimize(d, n, &b->opt, &o, &on);
@@ -300,9 +301,11 @@ int main(int argc, char **argv) {
       continue;
     }
     if (mode == M_INFO) {
-      printf("%s: %s %ux%u, %u channel%s, %u-bit, %zu bytes\n", j->in,
+      printf("%s: %s %ux%u, %u channel%s, %u-bit, %zu bytes", j->in,
              pd_format_name(j->fmt), j->w, j->h, j->ch, j->ch > 1 ? "s" : "",
              j->depth, j->in_len);
+      if (j->frames > 1) printf(", %u frames", j->frames);
+      printf("\n");
       continue;
     }
     sin += j->in_len;
