@@ -2,6 +2,29 @@
   "name": "pied-image",
   "version": "0.1.0",
   "description": "Zero-dependency image codec and optimizer written in C, for Node.js and Bun",
+  "keywords": [
+    "image",
+    "codec",
+    "optimizer",
+    "png",
+    "jpeg",
+    "webp",
+    "avif",
+    "heic",
+    "gif",
+    "lossless",
+    "compression",
+    "native",
+    "bun"
+  ],
+  "homepage": "https://github.com/aeadedoyin/pied-image#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aeadedoyin/pied-image.git"
+  },
+  "bugs": {
+    "url": "https://github.com/aeadedoyin/pied-image/issues"
+  },
   "main": "js/index.js",
   "types": "js/index.d.ts",
   "exports": {
@@ -11,14 +34,26 @@
       "require": "./js/index.js"
     }
   },
-  "bin": { "pied": "build/pied" },
-  "files": ["src", "js", "Makefile"],
+  "bin": {
+    "pied": "build/pied"
+  },
+  "files": [
+    "src",
+    "js",
+    "Makefile"
+  ],
   "scripts": {
     "install": "make",
     "build": "make",
     "test": "make test"
   },
-  "engines": { "node": ">=18", "bun": ">=1.0" },
-  "os": ["darwin", "linux"],
+  "engines": {
+    "node": ">=18",
+    "bun": ">=1.0"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
   "license": "MIT"
 }
