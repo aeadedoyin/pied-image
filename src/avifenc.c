@@ -29,8 +29,10 @@ static void put_be32_at(uint8_t *p, uint32_t v) {
 static void put_av1c(pd_buf *b, const pd_av1_enc_cfg *c,
                      const pd_av1_enc_out *o) {
   size_t at = box_open(b, "av1C", 0, 0);
+  int bd = c->bit_depth;
   uint8_t h[4] = {0x81, (uint8_t)(o->profile << 5 | o->level),
-                  (uint8_t)((c->mono ? 1 : 0) << 4 | (c->mono || c->ssx) << 3 |
+                  (uint8_t)((bd > 8) << 6 | (bd == 12) << 5 |
+                            (c->mono ? 1 : 0) << 4 | (c->mono || c->ssx) << 3 |
                             (c->mono || c->ssy) << 2),
                   0};
   pd_buf_put(b, h, 4);
@@ -38,11 +40,11 @@ static void put_av1c(pd_buf *b, const pd_av1_enc_cfg *c,
   box_close(b, at);
 }
 
-static void put_pixi(pd_buf *b, int n) {
+static void put_pixi(pd_buf *b, int n, int bd) {
   size_t at = box_open(b, "pixi", 1, 0);
   pd_buf_u8(b, (uint8_t)n);
   for (int i = 0; i < n; i++)
-    pd_buf_u8(b, 8);
+    pd_buf_u8(b, (uint8_t)bd);
   box_close(b, at);
 }
 
@@ -208,7 +210,7 @@ static int write_avif(const avif_t *A, const uint8_t *icc, size_t icc_n,
   put_ispe(b, A->w, A->h);
   padd(&pc, ++np, 0);
   padd(&pa, np, 0);
-  put_pixi(b, A->cc.mono ? 1 : 3);
+  put_pixi(b, A->cc.mono ? 1 : 3, A->cc.bit_depth);
   padd(&pc, ++np, 0);
   int pixi3 = np;
   if (!grid) {
@@ -239,7 +241,7 @@ static int write_avif(const avif_t *A, const uint8_t *icc, size_t icc_n,
       err = av1c_props(b, &A->cc, A->co, n, &np, cidx);
   }
   if (alpha) {
-    put_pixi(b, 1);
+    put_pixi(b, 1, A->cc.bit_depth);
     padd(grid ? &pat : &pa, ++np, 0);
     if (grid)
       padd(&pa, np, 0);
@@ -323,13 +325,13 @@ static uint8_t clamp8(int v) {
 
 /* BT.601 full-range coefficients in Q16; rgba rows are rs pixels apart */
 static void rgb_to_yuv(const uint8_t *rgba, size_t rs, uint32_t w, uint32_t h,
-                       int ssx, int ssy, int ident, uint8_t *pl[3]) {
+                       int ssx, int ssy, int ident, uint16_t *pl[3]) {
   size_t cw = (w + (uint32_t)ssx) >> ssx;
   for (uint32_t y = 0; y < h; y++)
     for (uint32_t x = 0; x < w; x++) {
       const uint8_t *p = rgba + ((size_t)y * rs + x) * 4;
       int yv = (19595 * p[0] + 38470 * p[1] + 7471 * p[2] + 32768) >> 16;
-      pl[0][(size_t)y * w + x] = ident ? p[1] : (uint8_t)yv;
+      pl[0][(size_t)y * w + x] = (uint16_t)(ident ? p[1] : yv);
     }
   for (uint32_t y = 0; y < (h + (uint32_t)ssy) >> ssy; y++)
     for (uint32_t x = 0; x < cw; x++) {
@@ -350,8 +352,8 @@ static void rgb_to_yuv(const uint8_t *rgba, size_t rs, uint32_t w, uint32_t h,
         }
       size_t o = (size_t)y * cw + x;
       if (ident) {
-        pl[1][o] = (uint8_t)b;
-        pl[2][o] = (uint8_t)r;
+        pl[1][o] = (uint16_t)b;
+        pl[2][o] = (uint16_t)r;
         continue;
       }
       int64_t u = -11059 * (int64_t)r - 21709 * (int64_t)g + 32768 * (int64_t)b;
@@ -362,53 +364,115 @@ static void rgb_to_yuv(const uint8_t *rgba, size_t rs, uint32_t w, uint32_t h,
     }
 }
 
+/* 16-bit samples rescaled to bd bits; the decoder maps them back exactly */
+static uint16_t to_bd(uint32_t v, int bd) {
+  uint32_t mx = (1u << bd) - 1;
+  return (uint16_t)((v * mx + 32767) / 65535);
+}
+
+/* rgb_to_yuv's arithmetic on 16-bit samples, scaled to bd bits */
+static void rgb16_to_yuv(const uint16_t *rgba, size_t rs, uint32_t w,
+                         uint32_t h, int ssx, int ssy, int ident, int bd,
+                         uint16_t *pl[3]) {
+  size_t cw = (w + (uint32_t)ssx) >> ssx;
+  int64_t mx = (1 << bd) - 1;
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++) {
+      const uint16_t *p = rgba + ((size_t)y * rs + x) * 4;
+      int64_t yv = 19595 * (int64_t)p[0] + 38470 * (int64_t)p[1] +
+                   7471 * (int64_t)p[2];
+      int64_t den = (int64_t)65535 << 16;
+      pl[0][(size_t)y * w + x] = ident ? to_bd(p[1], bd)
+                                       : (uint16_t)((yv * mx + den / 2) / den);
+    }
+  for (uint32_t y = 0; y < (h + (uint32_t)ssy) >> ssy; y++)
+    for (uint32_t x = 0; x < cw; x++) {
+      int64_t r = 0, g = 0, b = 0, n = 0;
+      for (int dy = 0; dy <= ssy; dy++)
+        for (int dx = 0; dx <= ssx; dx++) {
+          uint32_t yy = (y << ssy) + (uint32_t)dy;
+          uint32_t xx = (x << ssx) + (uint32_t)dx;
+          if (yy >= h)
+            yy = h - 1;
+          if (xx >= w)
+            xx = w - 1;
+          const uint16_t *p = rgba + ((size_t)yy * rs + xx) * 4;
+          r += p[0];
+          g += p[1];
+          b += p[2];
+          n++;
+        }
+      size_t o = (size_t)y * cw + x;
+      if (ident) {
+        pl[1][o] = to_bd((uint32_t)b, bd);
+        pl[2][o] = to_bd((uint32_t)r, bd);
+        continue;
+      }
+      int64_t u = (-11059 * r - 21709 * g + 32768 * b) * mx;
+      int64_t v = (32768 * r - 27439 * g - 5329 * b) * mx;
+      int64_t den = 65535 * n << 16, off = (mx + 1) / 2 * den + (den >> 1);
+      int64_t cu = (u + off) / den, cv = (v + off) / den;
+      pl[1][o] = (uint16_t)(cu < 0 ? 0 : cu > mx ? mx : cu);
+      pl[2][o] = (uint16_t)(cv < 0 ? 0 : cv > mx ? mx : cv);
+    }
+}
+
 /* copies a tile out of the image, repeating the last row and column */
 static void tile_copy(const pd_image *rgba, uint32_t x0, uint32_t y0,
                       uint32_t tw, uint32_t th, uint8_t *dst) {
   uint32_t w = rgba->width, h = rgba->height;
   uint32_t cw = w - x0 < tw ? w - x0 : tw;
+  size_t px = rgba->depth / 2;
   for (uint32_t y = 0; y < th; y++) {
     uint32_t sy = y0 + y < h ? y0 + y : h - 1;
-    const uint8_t *s = rgba->pixels + ((size_t)sy * w + x0) * 4;
-    uint8_t *o = dst + (size_t)y * tw * 4;
-    memcpy(o, s, (size_t)cw * 4);
+    const uint8_t *s = rgba->pixels + ((size_t)sy * w + x0) * px;
+    uint8_t *o = dst + (size_t)y * tw * px;
+    memcpy(o, s, (size_t)cw * px);
     for (uint32_t x = cw; x < tw; x++)
-      memcpy(o + (size_t)x * 4, s + (size_t)(cw - 1) * 4, 4);
+      memcpy(o + (size_t)x * px, s + (size_t)(cw - 1) * px, px);
   }
 }
 
+/* rgba holds 8-bit samples when cc.bit_depth is 8, else 16-bit */
 static int encode_tile(const avif_t *A, const uint8_t *rgba, size_t rs,
                        uint32_t w, uint32_t h, pd_av1_enc_out *co,
                        pd_av1_enc_out *ao) {
   const pd_av1_enc_cfg *cc = &A->cc;
+  int bd = cc->bit_depth;
   size_t n = (size_t)w * h;
   size_t cw = (w + (uint32_t)cc->ssx) >> cc->ssx;
   size_t ch = (h + (uint32_t)cc->ssy) >> cc->ssy;
-  uint8_t *pl[4] = {NULL, NULL, NULL, NULL};
-  pl[0] = (uint8_t *)malloc(n);
-  pl[1] = (uint8_t *)malloc(cw * ch);
-  pl[2] = (uint8_t *)malloc(cw * ch);
+  uint16_t *pl[4] = {NULL, NULL, NULL, NULL};
+  pl[0] = (uint16_t *)malloc(n * 2);
+  pl[1] = (uint16_t *)malloc(cw * ch * 2);
+  pl[2] = (uint16_t *)malloc(cw * ch * 2);
   if (A->alpha)
-    pl[3] = (uint8_t *)malloc(n);
+    pl[3] = (uint16_t *)malloc(n * 2);
   int err = PD_ERR_NOMEM;
   if (!pl[0] || !pl[1] || !pl[2] || (A->alpha && !pl[3]))
     goto done;
-  rgb_to_yuv(rgba, rs, w, h, cc->ssx, cc->ssy, cc->mc == 0, pl);
+  const uint16_t *r16 = (const uint16_t *)(const void *)rgba;
+  if (bd == 8)
+    rgb_to_yuv(rgba, rs, w, h, cc->ssx, cc->ssy, cc->mc == 0, pl);
+  else
+    rgb16_to_yuv(r16, rs, w, h, cc->ssx, cc->ssy, cc->mc == 0, bd, pl);
   if (A->alpha)
     for (uint32_t y = 0; y < h; y++)
-      for (uint32_t x = 0; x < w; x++)
-        pl[3][(size_t)y * w + x] = rgba[((size_t)y * rs + x) * 4 + 3];
+      for (uint32_t x = 0; x < w; x++) {
+        size_t i = ((size_t)y * rs + x) * 4 + 3;
+        pl[3][(size_t)y * w + x] = bd == 8 ? rgba[i] : to_bd(r16[i], bd);
+      }
   pd_av1_enc_cfg c = *cc;
   c.width = (int)w;
   c.height = (int)h;
   size_t st[3] = {w, cw, cw};
-  if ((err = pd_av1_encode(&c, (const uint8_t *const *)pl, st, co)))
+  if ((err = pd_av1_encode(&c, (const uint16_t *const *)pl, st, co)))
     goto done;
   if (A->alpha) {
     pd_av1_enc_cfg a = A->ac;
     a.width = (int)w;
     a.height = (int)h;
-    const uint8_t *ap[3] = {pl[3], NULL, NULL};
+    const uint16_t *ap[3] = {pl[3], NULL, NULL};
     size_t ast[3] = {w, 0, 0};
     err = pd_av1_encode(&a, ap, ast, ao);
   }
@@ -416,6 +480,32 @@ done:
   for (int i = 0; i < 4; i++)
     free(pl[i]);
   return err;
+}
+
+/* within one 16-bit step of a bd-bit level, which covers decoders that
+ * expand by rounding, by Q16 scaling or by bit replication */
+static int fits_bd(uint32_t v, int bd) {
+  int64_t mx = (1 << bd) - 1;
+  int64_t e = (int64_t)v * mx - (int64_t)to_bd(v, bd) * 65535;
+  return e > -mx && e < mx;
+}
+
+/* 16-bit input is coded at the fewest bits of 8, 10 and 12 that hold it;
+ * otherwise at 12 bits when lossless and 10 when lossy */
+static int content_bits(const pd_image *img, int lossless) {
+  const uint16_t *p = (const uint16_t *)(const void *)img->pixels;
+  size_t n = (size_t)img->width * img->height * img->channels;
+  int ok8 = 1, ok10 = 1, ok12 = 1;
+  for (size_t i = 0; i < n && (ok8 || ok10 || ok12); i++) {
+    ok8 &= fits_bd(p[i], 8);
+    ok10 &= fits_bd(p[i], 10);
+    ok12 &= fits_bd(p[i], 12);
+  }
+  if (ok8)
+    return 8;
+  if (ok10)
+    return 10;
+  return ok12 || lossless ? 12 : 10;
 }
 
 /* tiles per side and tile size, so no tile exceeds lim samples */
@@ -455,19 +545,23 @@ int pd_avif_encode_tiled(const pd_image *img, const pd_options *o,
   if (A.tw > 65536 || A.th > 65536)
     return PD_ERR_LIMIT;
   A.n = A.cols * A.rows;
+  int bd = img->depth == 16 ? content_bits(img, o->lossless) : 8;
   pd_image rgba;
   memset(&rgba, 0, sizeof(rgba));
-  int err = pd_image_convert(img, 4, 8, &rgba);
+  int err = pd_image_convert(img, 4, bd == 8 ? 8 : 16, &rgba);
   if (err)
     return err;
   uint32_t w = img->width, h = img->height;
   size_t n = (size_t)w * h;
+  const uint16_t *r16 = (const uint16_t *)(const void *)rgba.pixels;
   int gray = 1;
   for (size_t i = 0; i < n && (gray || !A.alpha); i++) {
-    const uint8_t *p = rgba.pixels + i * 4;
+    uint32_t p[4];
+    for (size_t k = 0; k < 4; k++)
+      p[k] = bd == 8 ? rgba.pixels[i * 4 + k] : r16[i * 4 + k];
     if (p[0] != p[1] || p[1] != p[2])
       gray = 0;
-    if (p[3] != 255)
+    if (p[3] != (bd == 8 ? 255u : 65535u))
       A.alpha = 1;
   }
   int q = o->quality <= 0 ? 90 : o->quality > 100 ? 100 : o->quality;
@@ -487,6 +581,7 @@ int pd_avif_encode_tiled(const pd_image *img, const pd_options *o,
   cc->effort = o->effort;
   cc->threads = o->threads;
   cc->lossless = o->lossless;
+  cc->bit_depth = bd;
   int icc = img->icc && img->icc_len && !o->strip;
   if (icc) {
     cc->cp = 2;
@@ -504,7 +599,8 @@ int pd_avif_encode_tiled(const pd_image *img, const pd_options *o,
     goto done;
   }
   A.ao = A.co + A.n;
-  if (A.n > 1 && !(tile = (uint8_t *)malloc((size_t)A.tw * A.th * 4))) {
+  size_t px = bd == 8 ? 4 : 8;
+  if (A.n > 1 && !(tile = (uint8_t *)malloc((size_t)A.tw * A.th * px))) {
     err = PD_ERR_NOMEM;
     goto done;
   }

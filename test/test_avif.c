@@ -84,6 +84,9 @@ static void synth(pd_image *img, uint32_t w, uint32_t h, int ch, int depth,
         } else if (kind == 1) {
           int k = ((x / 9) + (y / 7) * 3 + c) % 5;
           v = k * 0.22 + 0.05;
+        } else if (kind == 3) {
+          double e = (rnd() % 3) / 4095.0;
+          v = (rnd() & 1) ? 1.0 - e : e;
         } else {
           double g = 0.5 + 0.4 * sin(x * 0.031 + c) * cos(y * 0.023 - c);
           if (((x / 37) + (y / 29)) % 4 == 0)
@@ -533,7 +536,7 @@ static double psnr_rgb(const pd_image *a, const pd_image *b) {
 }
 
 /* libheif keeps alpha in PNG output; compare it with pied's alpha */
-static long heif_alpha_check(const char *path, const pd_image *dec) {
+static long heif_alpha_check(const char *path, const pd_image *dec, int bd) {
   char png[512];
   snprintf(png, sizeof(png), "%s/h.png", g_dir);
   remove(png);
@@ -549,16 +552,22 @@ static long heif_alpha_check(const char *path, const pd_image *dec) {
   if (e)
     return -1;
   long diff = -1;
+  /* libheif shifts high bit depth alpha up; pied rescales it */
+  uint32_t mx = (1u << bd) - 1, sh = 16 - (uint32_t)bd;
   if (h.width == dec->width && h.height == dec->height &&
       !pd_image_convert(&h, 4, dec->depth, &x) &&
       !pd_image_convert(dec, 4, dec->depth, &y)) {
     diff = 0;
     size_t np = (size_t)h.width * h.height;
     for (size_t i = 0; i < np; i++)
-      diff += dec->depth == 16
-                  ? ((uint16_t *)x.pixels)[i * 4 + 3] !=
-                        ((uint16_t *)y.pixels)[i * 4 + 3]
-                  : x.pixels[i * 4 + 3] != y.pixels[i * 4 + 3];
+      if (dec->depth == 16) {
+        uint32_t a = ((uint16_t *)(void *)x.pixels)[i * 4 + 3];
+        uint32_t b = ((uint16_t *)(void *)y.pixels)[i * 4 + 3];
+        a = sh ? (a + (1u << (sh - 1))) >> sh : a;
+        diff += (a > mx ? mx : a) != (b * mx + 32767) / 65535;
+      } else {
+        diff += x.pixels[i * 4 + 3] != y.pixels[i * 4 + 3];
+      }
   }
   pd_image_free(&h);
   pd_image_free(&x);
@@ -570,12 +579,50 @@ typedef struct {
   const char *name;
   uint32_t w, h, tile;
   int ch, depth, kind, q, lossless, sub, effort;
+  int bits, want_bd; /* 16-bit content precision, expected coded depth */
 } tcase_t;
+
+/* keeps only what a bits-deep sample holds, expanded back to 16 bits the
+ * way pied's decoder does: Q16 scale for color, exact rounding for alpha */
+static void quantize16(pd_image *img, int bits) {
+  uint32_t mx = (1u << bits) - 1, ch = img->channels;
+  int64_t f = llround(65535.0 / mx * 65536);
+  uint16_t *p = (uint16_t *)(void *)img->pixels;
+  size_t n = (size_t)img->width * img->height * ch;
+  for (size_t i = 0; i < n; i++) {
+    uint32_t q = (p[i] * mx + 32767) / 65535;
+    int alpha = (ch == 2 || ch == 4) && i % ch == ch - 1;
+    p[i] = alpha ? (uint16_t)((q * 65535 + mx / 2) / mx)
+                 : (uint16_t)((f * q + 32768) >> 16);
+  }
+}
+
+static int same16(const pd_image *a, const pd_image *b) {
+  pd_image x;
+  memset(&x, 0, sizeof(x));
+  if (pd_image_convert(b, a->channels, 16, &x))
+    return 0;
+  size_t n = (size_t)a->width * a->height * a->channels * 2;
+  int ok = !memcmp(a->pixels, x.pixels, n);
+  if (!ok) {
+    const uint16_t *pa = (const uint16_t *)(void *)a->pixels;
+    const uint16_t *pb = (const uint16_t *)(void *)x.pixels;
+    for (size_t i = 0; i < n / 2; i++)
+      if (pa[i] != pb[i]) {
+        printf("  first diff at %zu: %u vs %u\n", i, pa[i], pb[i]);
+        break;
+      }
+  }
+  pd_image_free(&x);
+  return ok;
+}
 
 /* encodes, then checks pied, dav1d, ffmpeg and libheif agree */
 static void run_case(const tcase_t *c, size_t *bytes, double *psnr) {
   pd_image img;
   synth(&img, c->w, c->h, c->ch, c->depth, c->kind);
+  if (c->bits)
+    quantize16(&img, c->bits);
   pd_options o;
   pd_options_default(&o);
   o.quality = c->q;
@@ -605,6 +652,8 @@ static void run_case(const tcase_t *c, size_t *bytes, double *psnr) {
       *psnr = p;
     if (c->lossless && c->depth == 8)
       check(p == 99, "%s: lossless round trip psnr %.2f", c->name, p);
+    else if (c->lossless && c->bits && c->bits == c->want_bd)
+      check(same16(&img, &dec), "%s: lossless 16-bit round trip", c->name);
     else
       check(p > 30, "%s: psnr %.2f", c->name, p);
   }
@@ -617,6 +666,8 @@ static void run_case(const tcase_t *c, size_t *bytes, double *psnr) {
     int ident = c->lossless && c->ch >= 3;
     e = item_yuv(&f, f.primary, &y, &nt);
     check(!e, "%s: compose %d tiles", c->name, nt);
+    if (!e && c->want_bd)
+      check(y.bd == c->want_bd, "%s: coded at %d bits", c->name, y.bd);
     if (g_have_dav1d) {
       int cnt;
       int bad = dav1d_check(&f, &cnt);
@@ -635,7 +686,8 @@ static void run_case(const tcase_t *c, size_t *bytes, double *psnr) {
       int r = run("heif-dec --quiet %s %s >/dev/null 2>&1", path, y4m);
       size_t n = 0;
       uint8_t *raw = r ? NULL : read_file(y4m, &n);
-      if (raw && y.np == 3 && y.ssx && y.ssy && !ident && c->ch < 4) {
+      if (raw && y.np == 3 && y.ssx && y.ssy && !ident && c->ch < 4 &&
+          y.bd == 8) {
         /* y4m: header line, then FRAME line, then planes */
         size_t k = 0, lines = 0;
         while (k < n && lines < 2)
@@ -649,7 +701,7 @@ static void run_case(const tcase_t *c, size_t *bytes, double *psnr) {
       }
       free(raw);
       if ((c->ch == 2 || c->ch == 4) && have_dec)
-        check(heif_alpha_check(path, &dec) == 0,
+        check(heif_alpha_check(path, &dec, y.bd) == 0,
               "%s: libheif alpha matches pied", c->name);
     }
     yuv_free(&y);
@@ -662,20 +714,46 @@ static void run_case(const tcase_t *c, size_t *bytes, double *psnr) {
 
 static void test_grid(void) {
   const tcase_t cases[] = {
-      {"grid_444", 200, 150, 64, 3, 8, 0, 60, 0, 0, 4},
-      {"grid_420_alpha", 203, 131, 64, 4, 8, 0, 50, 0, 420, 4},
-      {"grid_422", 190, 70, 128, 3, 8, 0, 70, 0, 422, 4},
-      {"grid_gray", 150, 150, 64, 1, 8, 0, 60, 0, 0, 4},
-      {"grid_lossless", 140, 100, 64, 4, 8, 1, 0, 1, 0, 2},
-      {"grid_420_q20", 260, 64, 128, 3, 8, 0, 20, 0, 420, 6},
+      {"grid_444", 200, 150, 64, 3, 8, 0, 60, 0, 0, 4, 0, 8},
+      {"grid_420_alpha", 203, 131, 64, 4, 8, 0, 50, 0, 420, 4, 0, 8},
+      {"grid_422", 190, 70, 128, 3, 8, 0, 70, 0, 422, 4, 0, 8},
+      {"grid_gray", 150, 150, 64, 1, 8, 0, 60, 0, 0, 4, 0, 8},
+      {"grid_lossless", 140, 100, 64, 4, 8, 1, 0, 1, 0, 2, 0, 8},
+      {"grid_420_q20", 260, 64, 128, 3, 8, 0, 20, 0, 420, 6, 0, 8},
   };
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
     run_case(&cases[i], NULL, NULL);
   /* over 16384 px per side through the public entry point */
-  const tcase_t wide = {"grid_wide", 16500, 24, 16384, 3, 8, 0, 50, 0, 420, 2};
+  const tcase_t wide = {"grid_wide", 16500, 24, 16384, 3, 8, 0, 50, 0, 420,
+                        2,           0,     8};
   run_case(&wide, NULL, NULL);
-  const tcase_t tall = {"grid_tall", 20, 17000, 16384, 4, 8, 0, 50, 0, 0, 2};
+  const tcase_t tall = {"grid_tall", 20, 17000, 16384, 4, 8, 0, 50, 0, 0,
+                        2,           0,     8};
   run_case(&tall, NULL, NULL);
+}
+
+static void test_depth(void) {
+  const tcase_t cases[] = {
+      {"hbd_444", 160, 120, 16384, 3, 16, 0, 60, 0, 0, 4, 0, 10},
+      {"hbd_420", 161, 97, 16384, 3, 16, 0, 50, 0, 420, 4, 0, 10},
+      {"hbd_422", 120, 80, 16384, 3, 16, 0, 70, 0, 422, 4, 0, 10},
+      {"hbd_gray_alpha", 100, 90, 16384, 2, 16, 0, 60, 0, 0, 4, 0, 10},
+      {"hbd_alpha_420", 100, 90, 16384, 4, 16, 0, 40, 0, 420, 6, 0, 10},
+      {"hbd_8bit_content", 100, 90, 16384, 3, 16, 0, 60, 0, 0, 4, 8, 8},
+      {"hbd_ll10", 90, 70, 16384, 4, 16, 0, 0, 1, 0, 2, 10, 10},
+      {"hbd_ll12", 90, 70, 16384, 4, 16, 0, 0, 1, 0, 2, 12, 12},
+      {"hbd_ll16", 90, 70, 16384, 3, 16, 0, 0, 1, 0, 2, 0, 12},
+      {"hbd_ll12_noise", 64, 64, 16384, 3, 16, 3, 0, 1, 0, 4, 12, 12},
+      {"ll8_noise", 64, 64, 16384, 3, 8, 3, 0, 1, 0, 4, 0, 8},
+      {"hbd_12_420", 130, 66, 16384, 3, 16, 0, 60, 0, 420, 4, 12, 12},
+      {"hbd_12_444", 130, 66, 16384, 3, 16, 2, 80, 0, 0, 6, 12, 12},
+      {"hbd_12_422", 66, 130, 16384, 3, 16, 0, 30, 0, 422, 4, 12, 12},
+      {"hbd_12_gray", 66, 66, 16384, 1, 16, 0, 60, 0, 0, 4, 12, 12},
+      {"hbd_10_screen", 128, 96, 16384, 3, 16, 1, 60, 0, 0, 6, 10, 10},
+      {"hbd_grid", 150, 100, 64, 4, 16, 0, 60, 0, 420, 4, 0, 10},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    run_case(&cases[i], NULL, NULL);
 }
 
 int main(int argc, char **argv) {
@@ -690,6 +768,8 @@ int main(int argc, char **argv) {
          g_have_ffmpeg, g_have_heif);
   if (!only || !strcmp(only, "grid"))
     test_grid();
+  if (!only || !strcmp(only, "depth"))
+    test_depth();
   printf("%d passed, %d failed\n", g_pass, g_fail);
   return g_fail != 0;
 }

@@ -290,7 +290,7 @@ static void fill_costs(cost_t *k, const cdf_t *c) {
 typedef struct {
   uint8_t bs, skip, ymode, uvmode, txsz, use_fi, fi_mode, pal_n;
   int8_t ay, auv, cfl_u, cfl_v;
-  uint8_t pal[8];
+  uint16_t pal[8];
 } blk_t;
 
 /* quantized levels of one plane of a block, transform blocks in order */
@@ -299,7 +299,7 @@ typedef struct {
   uint16_t eob[256];
   uint8_t type[256];
   int32_t off[256];
-  int16_t *lv;
+  int32_t *lv;
 } txs_t;
 
 typedef struct {
@@ -341,7 +341,7 @@ typedef struct {
   size_t lpos;
   int16_t res[64 * 64];
   int32_t coef[32 * 32];
-  int16_t lv[1024], lvb[1024];
+  int32_t lv[1024], lvb[1024];
   const int16_t *rin[3];
   int16_t *rcy, *rcu;
   int typesearch;
@@ -354,7 +354,7 @@ struct aenc {
   speed_t sp;
   int w, h, np, ssx, ssy;
   int vw[3], vh[3];
-  uint8_t *src[3];
+  uint16_t *src[3];
   int qidx, lossless, threads, effort;
   int q[3][2];
   int64_t lam, lams;
@@ -526,7 +526,7 @@ static void txb_ctx(const tile_t *t, int plane, int x4, int y4, int txsz,
 }
 
 static void txb_ctx_set(tile_t *t, int plane, int x4, int y4, int txsz,
-                        const int16_t *lv, int eob) {
+                        const int32_t *lv, int eob) {
   int cul = 0, dcc = 0;
   for (int i = 0; i < eob; i++) {
     cul += iabs(lv[i]);
@@ -622,13 +622,13 @@ static void wlit(tenc_t *te, int v, int n) {
     wbit(te, (v >> i) & 1);
 }
 
-static int16_t log_get(tenc_t *te) {
-  const int16_t *p = (const int16_t *)te->log.p;
+static int32_t log_get(tenc_t *te) {
+  const int32_t *p = (const int32_t *)te->log.p;
   return p[te->lpos++];
 }
 
 static void w_coeffs(tenc_t *te, int plane, int sx, int sy, int txsz,
-                     int ptx, const int16_t *lv, int eob) {
+                     int ptx, const int32_t *lv, int eob) {
   tile_t *t = te->wt;
   const dec_t *d = t->d;
   cdf_t *c = &t->cdf;
@@ -739,11 +739,11 @@ static void pal_dims(const tile_t *t, int *bw, int *bh, int *ow, int *oh) {
 }
 
 /* the decoder's index map, rebuilt from the source since colors are exact */
-static void pal_map(const aenc_t *E, tile_t *t, const uint8_t *pal, int n) {
+static void pal_map(const aenc_t *E, tile_t *t, const uint16_t *pal, int n) {
   int bw, bh, ow, oh;
   pal_dims(t, &bw, &bh, &ow, &oh);
   size_t st = (size_t)E->d.stride[0];
-  const uint8_t *s = E->src[0] + (size_t)t->mi_row * 4 * st + t->mi_col * 4;
+  const uint16_t *s = E->src[0] + (size_t)t->mi_row * 4 * st + t->mi_col * 4;
   uint8_t *m = t->cmap[0];
   for (int i = 0; i < oh; i++)
     for (int j = 0; j < ow; j++) {
@@ -763,13 +763,13 @@ static void pal_map(const aenc_t *E, tile_t *t, const uint8_t *pal, int n) {
 }
 
 /* returns the sorted distinct values of the block when there are 2 to 8 */
-static int pal_colors(const aenc_t *E, const tile_t *t, uint8_t *pal) {
-  int bw, bh, ow, oh, n = 0;
+static int pal_colors(const aenc_t *E, const tile_t *t, uint16_t *pal) {
+  int bw, bh, ow, oh, n = 0, nv = 1 << E->d.bd;
   pal_dims(t, &bw, &bh, &ow, &oh);
-  uint8_t seen[256];
-  memset(seen, 0, sizeof(seen));
+  uint8_t seen[4096];
+  memset(seen, 0, (size_t)nv);
   size_t st = (size_t)E->d.stride[0];
-  const uint8_t *s = E->src[0] + (size_t)t->mi_row * 4 * st + t->mi_col * 4;
+  const uint16_t *s = E->src[0] + (size_t)t->mi_row * 4 * st + t->mi_col * 4;
   for (int i = 0; i < oh; i++)
     for (int j = 0; j < ow; j++) {
       int v = s[(size_t)i * st + (size_t)j];
@@ -782,9 +782,9 @@ static int pal_colors(const aenc_t *E, const tile_t *t, uint8_t *pal) {
   if (n < 2)
     return 0;
   n = 0;
-  for (int v = 0; v < 256; v++)
+  for (int v = 0; v < nv; v++)
     if (seen[v])
-      pal[n++] = (uint8_t)v;
+      pal[n++] = (uint16_t)v;
   return n;
 }
 
@@ -875,8 +875,9 @@ static int pal_cache(tile_t *t, uint16_t *cache) {
   return n;
 }
 
-/* inverse of the decoder's read_palette_colors for an 8-bit luma palette */
-static void w_pal_colors(tenc_t *te, tile_t *t, const uint8_t *pal, int n) {
+/* inverse of the decoder's read_palette_colors for a luma palette */
+static void w_pal_colors(tenc_t *te, tile_t *t, const uint16_t *pal, int n) {
+  int bd = t->d->bd;
   uint16_t cache[16];
   int cn = pal_cache(t, cache), used = 0, rem[8], nr = 0;
   uint8_t take[8] = {0};
@@ -895,23 +896,24 @@ static void w_pal_colors(tenc_t *te, tile_t *t, const uint8_t *pal, int n) {
       rem[nr++] = pal[k];
   if (!nr)
     return;
-  wlit(te, rem[0], 8);
+  wlit(te, rem[0], bd);
   if (nr == 1)
     return;
+  int top = (1 << bd) - 1;
   for (int b2 = 0; b2 < 4; b2++) {
-    int bits = 5 + b2, ok = 1;
+    int bits = bd - 3 + b2, ok = 1;
     for (int i = 1; i < nr && ok; i++) {
       if (rem[i] - rem[i - 1] - 1 >= (1 << bits))
         ok = 0;
-      bits = imin(bits, clog2(255 - rem[i]));
+      bits = imin(bits, clog2(top - rem[i]));
     }
     if (!ok && b2 < 3)
       continue;
     wlit(te, b2, 2);
-    bits = 5 + b2;
+    bits = bd - 3 + b2;
     for (int i = 1; i < nr; i++) {
       wlit(te, rem[i] - rem[i - 1] - 1, bits);
-      bits = imin(bits, clog2(255 - rem[i]));
+      bits = imin(bits, clog2(top - rem[i]));
     }
     return;
   }
@@ -937,7 +939,7 @@ static void w_block(tenc_t *te, int r, int c, int bs) {
   b.txsz = (uint8_t)log_get(te);
   b.pal_n = (uint8_t)log_get(te);
   for (int i = 0; i < b.pal_n; i++)
-    b.pal[i] = (uint8_t)log_get(te);
+    b.pal[i] = (uint16_t)log_get(te);
   t->pal_y = b.pal_n;
   t->ymode = b.ymode;
   t->uvmode = b.uvmode;
@@ -1040,7 +1042,7 @@ static void w_block(tenc_t *te, int r, int c, int bs) {
         if (sx >= maxx || sy >= maxy)
           continue;
         int eob = log_get(te), ptx = log_get(te);
-        int16_t lv[1024];
+        int32_t lv[1024];
         for (int i = 0; i < eob; i++)
           lv[i] = log_get(te);
         w_coeffs(te, plane, sx, sy, tx, plane ? ctype : ptx, lv, eob);
@@ -1483,7 +1485,7 @@ static int type_cost(const tenc_t *te, const tile_t *t, int txsz, int ptx) {
 }
 
 static int coef_cost(const tenc_t *te, int plane, int txsz, int ptx, int ctx,
-                     int dctx, const int16_t *lv, int eob) {
+                     int dctx, const int32_t *lv, int eob) {
   const cost_t *k = &te->k;
   int szc = (Tx_Size_Sqr[txsz] + Tx_Size_Sqr_Up[txsz] + 1) >> 1;
   int pt = plane > 0;
@@ -1524,7 +1526,7 @@ static int coef_cost(const tenc_t *te, int plane, int txsz, int ptx, int ctx,
 
 /* C is at 8x orthonormal scale: (C - level * q)^2 is 64x pixel error */
 static int quantize(tenc_t *te, const int32_t *C, int plane, int txsz,
-                    int ptx, int ctx, int dctx, int16_t *lv, int64_t *J,
+                    int ptx, int ctx, int dctx, int32_t *lv, int64_t *J,
                     int64_t *Dq, int64_t *En) {
   const aenc_t *E = te->E;
   const cost_t *k = &te->k;
@@ -1541,14 +1543,14 @@ static int quantize(tenc_t *te, const int32_t *C, int plane, int txsz,
   if (E->lossless) {
     int eob = 0;
     for (int ci = 0; ci < area; ci++) {
-      lv[ci] = (int16_t)C[scan[ci]];
+      lv[ci] = C[scan[ci]];
       if (lv[ci])
         eob = ci + 1;
     }
     *J = *Dq = *En = 0;
     return eob;
   }
-  int16_t hi[1024];
+  int32_t hi[1024];
   int prevnz[1024];
   int64_t dz = 0, tail = 0;
   int last = -1;
@@ -1557,7 +1559,7 @@ static int quantize(tenc_t *te, const int32_t *C, int plane, int txsz,
     dz += (int64_t)a * a;
     tail += (int64_t)a * a;
     int l = (a + (q >> 1)) / q;
-    hi[ci] = (int16_t)imin(l, 32000);
+    hi[ci] = imin(l, 1 << 18);
     prevnz[ci] = last;
     if (l) {
       last = ci;
@@ -1638,7 +1640,7 @@ static int quantize(tenc_t *te, const int32_t *C, int plane, int txsz,
         continue;
       }
     }
-    lv[ci] = (int16_t)(cv < 0 ? -bestl : bestl);
+    lv[ci] = cv < 0 ? -bestl : bestl;
     *lp = (uint8_t)imin(bestl, 15);
     int64_t e = (int64_t)a - (int64_t)bestl * q;
     D += e * e;
@@ -1707,9 +1709,9 @@ static int64_t sse_txb(const aenc_t *E, int plane, int x0, int y0, int w,
   size_t st = (size_t)d->stride[plane];
   int64_t s = 0;
   for (int y = y0; y < y1; y++) {
-    const uint8_t *a = E->src[plane] + (size_t)y * st;
+    const uint16_t *a = E->src[plane] + (size_t)y * st;
     const uint16_t *b = d->pl[plane] + (size_t)y * st;
-    int acc = 0;
+    int64_t acc = 0;
     for (int x = x0; x < x1; x++) {
       int e = a[x] - b[x];
       acc += e * e;
@@ -1720,7 +1722,7 @@ static int64_t sse_txb(const aenc_t *E, int plane, int x0, int y0, int w,
 }
 
 static void recon_txb(tile_t *t, int plane, int sx, int sy, int txsz, int ptx,
-                      const int16_t *lv, int eob) {
+                      const int32_t *lv, int eob) {
   if (!eob)
     return;
   const uint16_t *scan = get_scan(txsz, ptx);
@@ -1779,13 +1781,13 @@ static void enc_plane(tenc_t *te, int plane, int txsz, int replay, txs_t *st,
       int ctx, dctx;
       txb_ctx(t, plane, sx >> 2, sy >> 2, txsz, &ctx, &dctx);
       int eob, ptx;
-      int16_t *lv;
+      int32_t *lv;
       if (replay) {
         eob = st->eob[idx];
         ptx = st->type[idx];
         lv = st->lv + st->off[idx];
       } else {
-        const uint8_t *s = E->src[plane] + (size_t)sy * ps + (size_t)sx;
+        const uint16_t *s = E->src[plane] + (size_t)sy * ps + (size_t)sx;
         const uint16_t *p = d->pl[plane] + (size_t)sy * ps + (size_t)sx;
         if (rin)
           memcpy(te->res, rin, (size_t)(tw * th) * sizeof(int16_t));
@@ -1817,13 +1819,13 @@ static void enc_plane(tenc_t *te, int plane, int txsz, int replay, txs_t *st,
             ben = en;
             eob = e;
             ptx = tt;
-            memcpy(te->lvb, te->lv, (size_t)e * sizeof(int16_t));
+            memcpy(te->lvb, te->lv, (size_t)e * sizeof(int32_t));
           }
         }
         if (!eob)
           ptx = plane ? ptx : DCT_DCT;
         lv = st->lv + st->nlv;
-        memcpy(lv, te->lvb, (size_t)eob * sizeof(int16_t));
+        memcpy(lv, te->lvb, (size_t)eob * sizeof(int32_t));
         st->eob[idx] = (uint16_t)eob;
         st->type[idx] = (uint8_t)ptx;
         st->off[idx] = st->nlv;
@@ -1988,7 +1990,7 @@ static int64_t pre_score(tenc_t *te, int plane, int txsz, int16_t *keep) {
   int w = Tx_Width[txsz], h = Tx_Height[txsz];
   pred_txb(t, plane, bx, by, txsz, 0, 0);
   size_t ps = (size_t)d->stride[plane];
-  const uint8_t *s = E->src[plane] + (size_t)by * ps + (size_t)bx;
+  const uint16_t *s = E->src[plane] + (size_t)by * ps + (size_t)bx;
   const uint16_t *p = d->pl[plane] + (size_t)by * ps + (size_t)bx;
   for (int i = 0; i < h; i++)
     for (int j = 0; j < w; j++)
@@ -2146,14 +2148,14 @@ static int64_t search_luma(tenc_t *te, int depth, node_t *nd, int *rate) {
         break;
     }
   }
-  uint8_t pal[8];
+  uint16_t pal[8];
   int pn = pal_ok(t) ? pal_colors(E, t, pal) : 0;
   if (pn) {
     const dec_t *d = t->d;
     int r = t->mi_row, cc = t->mi_col;
     int am = Intra_Mode_Context[t->avail_u ? MI(ymode, r - 1, cc) : DC_PRED];
     int lm = Intra_Mode_Context[t->avail_l ? MI(ymode, r, cc - 1) : DC_PRED];
-    int bctx = Mi_Width_Log2[bs] + Mi_Height_Log2[bs] - 2;
+    int bctx = Mi_Width_Log2[bs] + Mi_Height_Log2[bs] - 2, nb = d->bd;
     t->ymode = DC_PRED;
     t->angle_y = 0;
     t->use_fi = 0;
@@ -2161,7 +2163,7 @@ static int64_t search_luma(tenc_t *te, int depth, node_t *nd, int *rate) {
     int pr = te->k.ym[am][lm][DC_PRED] +
              symcost(te->wt->cdf.paly[bctx][pal_ctx(t)], 1, 2) +
              symcost(te->wt->cdf.palys[bctx], pn - 2, 7) +
-             256 * (8 + 5 * (pn - 1)) + pal_tokens(te, t, pn, 0);
+             256 * (nb + (nb - 3) * (pn - 1)) + pal_tokens(te, t, pn, 0);
     int tx = maxr;
     for (int k = 0; k < ntx; k++, tx = Split_Tx_Size[tx]) {
       ctx_load(te, 0, cbuf);
@@ -2624,8 +2626,8 @@ static int64_t search_part(tenc_t *te, int depth, int xi, int yi, int r,
 }
 
 static int log_put(tenc_t *te, int v) {
-  int16_t x = (int16_t)v;
-  if (pd_buf_put(&te->log, &x, 2)) {
+  int32_t x = v;
+  if (pd_buf_put(&te->log, &x, 4)) {
     te->err = PD_ERR_NOMEM;
     return 1;
   }
@@ -2655,7 +2657,7 @@ static void log_blk(tenc_t *te, const blk_t *b, txs_t *const *st, int r,
     for (int i = 0; i < s->n; i++) {
       log_put(te, s->eob[i]);
       log_put(te, s->type[i]);
-      const int16_t *lv = s->lv + s->off[i];
+      const int32_t *lv = s->lv + s->off[i];
       for (int k = 0; k < s->eob[i]; k++)
         log_put(te, lv[k]);
     }
@@ -2749,7 +2751,7 @@ static void search_tile(void *ctx, int i) {
       fill_costs(&te->k, &w->cdf);
       sb_bdec(t, r, c);
       search_part(te, 0, 0, 0, r, c, BLOCK_64X64);
-      size_t start = te->log.n / 2;
+      size_t start = te->log.n / 4;
       log_tree(te, 0, 0, 0, r, c, BLOCK_64X64);
       te->lpos = start;
       te->ec = NULL;
@@ -2875,7 +2877,7 @@ static void cdef_eval(const cdefj_t *j, int plane, int r, int c, int ydir,
   int ph = (d->f.mi_rows * 4) >> ssy, pw = (d->f.mi_cols * 4) >> ssx;
   ptrdiff_t st = d->stride[plane];
   const uint16_t *src = d->pl[plane];
-  int damp = d->f.cdef_damp - u;
+  int cs = d->bd - 8, damp = d->f.cdef_damp + cs - u;
   int dirs[2] = {0, plane ? Cdef_Uv_Dir[d->ssx][d->ssy][ydir] : ydir};
   int n = w * h;
   int16_t pd[2][4][64], sd[2][8][64];
@@ -2918,7 +2920,7 @@ static void cdef_eval(const cdefj_t *j, int plane, int r, int c, int ydir,
   int16_t S[2][4][64];
   for (int cf = 0; cf < 2; cf++)
     for (int b = 0; b < nsv; b++) {
-      int sec = j->sv[u][b];
+      int sec = j->sv[u][b] << cs;
       int sadj = sec ? imax(0, damp - flog2((uint32_t)sec)) : 0;
       for (int px = 0; px < n; px++) {
         int s = 0;
@@ -2928,11 +2930,12 @@ static void cdef_eval(const cdefj_t *j, int plane, int r, int c, int ydir,
         S[cf][b][px] = (int16_t)s;
       }
     }
-  const uint8_t *sp = E->src[plane];
+  const uint16_t *sp = E->src[plane];
   for (int a = 0; a < npv; a++) {
-    int raw = j->pv[u][a], cf = raw > 0;
+    int raw = j->pv[u][a] << cs, cf = raw > 0;
     int pa = u ? raw : var ? (raw * (4 + vs) + 8) >> 4 : 0;
-    int pt = pa & 1, padj = pa ? imax(0, damp - flog2((uint32_t)pa)) : 0;
+    int pt = (pa >> cs) & 1;
+    int padj = pa ? imax(0, damp - flog2((uint32_t)pa)) : 0;
     int16_t P[64];
     for (int px = 0; px < n; px++) {
       int s = 0;
@@ -3165,7 +3168,9 @@ static int write_seq(aenc_t *E, pd_buf *out) {
   bw_put(&b, 0, 1);
   bw_put(&b, (uint32_t)E->d.s.cdef, 1);
   bw_put(&b, 0, 1);
-  bw_put(&b, 0, 1);
+  bw_put(&b, (uint32_t)(E->d.bd > 8), 1);
+  if (E->profile == 2 && E->d.bd > 8)
+    bw_put(&b, (uint32_t)(E->d.bd == 12), 1);
   if (E->profile != 1)
     bw_put(&b, (uint32_t)(E->np == 1), 1);
   bw_put(&b, (uint32_t)(g->cdesc != 0), 1);
@@ -3182,6 +3187,11 @@ static int write_seq(aenc_t *E, pd_buf *out) {
     bw_put(&b, (uint32_t)(g->full_range != 0), 1);
   } else if (!(cp == 1 && tc == 13 && mc == 0)) {
     bw_put(&b, (uint32_t)(g->full_range != 0), 1);
+    if (E->profile == 2 && E->d.bd == 12) {
+      bw_put(&b, (uint32_t)E->ssx, 1);
+      if (E->ssx)
+        bw_put(&b, (uint32_t)E->ssy, 1);
+    }
     if (E->ssx && E->ssy)
       bw_put(&b, 0, 2);
   }
@@ -3292,11 +3302,11 @@ static int screen_like(const aenc_t *E) {
   int64_t few = 0, all = 0;
   for (int y = 0; y + 8 <= E->h; y += 8)
     for (int x = 0; x + 8 <= E->w; x += 8) {
-      uint8_t v[9];
+      uint16_t v[9];
       int n = 0;
       for (int i = 0; i < 8 && n <= 8; i++)
         for (int j = 0; j < 8 && n <= 8; j++) {
-          uint8_t p = E->src[0][(size_t)(y + i) * st + (size_t)(x + j)];
+          uint16_t p = E->src[0][(size_t)(y + i) * st + (size_t)(x + j)];
           int k = 0;
           while (k < n && v[k] != p)
             k++;
@@ -3415,7 +3425,7 @@ static txs_t *new_st(int area) {
   txs_t *s = (txs_t *)calloc(1, sizeof(txs_t));
   if (!s)
     return NULL;
-  s->lv = (int16_t *)malloc((size_t)area * sizeof(int16_t));
+  s->lv = (int32_t *)malloc((size_t)area * sizeof(int32_t));
   if (!s->lv) {
     free(s);
     return NULL;
@@ -3501,7 +3511,7 @@ void pd_av1_enc_out_free(pd_av1_enc_out *out) {
   }
 }
 
-int pd_av1_encode(const pd_av1_enc_cfg *cfg, const uint8_t *const plane[3],
+int pd_av1_encode(const pd_av1_enc_cfg *cfg, const uint16_t *const plane[3],
                   const size_t stride[3], pd_av1_enc_out *out) {
   pthread_once(&g_once, enc_tables);
   memset(out, 0, sizeof(*out));
@@ -3525,7 +3535,11 @@ int pd_av1_encode(const pd_av1_enc_cfg *cfg, const uint8_t *const plane[3],
   E->threads = cfg->threads;
   E->lossless = cfg->lossless;
   E->qidx = E->lossless ? 0 : quality_qindex(cfg->quality);
-  E->profile = E->np == 1 || (E->ssx && E->ssy) ? 0 : !E->ssx ? 1 : 2;
+  int bd = cfg->bit_depth == 10 || cfg->bit_depth == 12 ? cfg->bit_depth : 8;
+  if (bd == 12)
+    E->profile = 2;
+  else
+    E->profile = E->np == 1 || (E->ssx && E->ssy) ? 0 : !E->ssx ? 1 : 2;
   E->level = pick_level(E->w, E->h);
   pick_speed(E);
   if ((E->lossless || E->effort >= 7) && (E->np == 1 || !E->ssx))
@@ -3535,12 +3549,12 @@ int pd_av1_encode(const pd_av1_enc_cfg *cfg, const uint8_t *const plane[3],
   s->filter_intra = E->sp.fi;
   s->edge_filter = 1;
   s->cdef = !E->lossless;
-  s->bd = 8;
+  s->bd = bd;
   s->mono = E->np == 1;
   s->ssx = E->ssx;
   s->ssy = E->ssy;
   s->valid = 1;
-  d->bd = 8;
+  d->bd = bd;
   d->np = E->np;
   d->ssx = E->ssx;
   d->ssy = E->ssy;
@@ -3569,17 +3583,18 @@ int pd_av1_encode(const pd_av1_enc_cfg *cfg, const uint8_t *const plane[3],
     E->vw[p] = ss ? (E->w + E->ssx) >> E->ssx : E->w;
     E->vh[p] = ss ? (E->h + E->ssy) >> E->ssy : E->h;
     size_t n = (size_t)d->pw[p] * (size_t)d->ph[p];
-    E->src[p] = (uint8_t *)malloc(n);
+    E->src[p] = (uint16_t *)malloc(n * 2);
     if (!E->src[p])
       goto done;
     for (int y = 0; y < d->ph[p]; y++) {
-      const uint8_t *sr = plane[p] + (size_t)imin(y, E->vh[p] - 1) * stride[p];
-      uint8_t *o = E->src[p] + (size_t)y * (size_t)d->stride[p];
-      memcpy(o, sr, (size_t)E->vw[p]);
-      memset(o + E->vw[p], sr[E->vw[p] - 1], (size_t)(d->pw[p] - E->vw[p]));
+      const uint16_t *sr = plane[p] + (size_t)imin(y, E->vh[p] - 1) * stride[p];
+      uint16_t *o = E->src[p] + (size_t)y * (size_t)d->stride[p];
+      memcpy(o, sr, (size_t)E->vw[p] * 2);
+      for (int x = E->vw[p]; x < d->pw[p]; x++)
+        o[x] = sr[E->vw[p] - 1];
     }
-    E->q[p][0] = Dc_Qlookup[0][E->qidx];
-    E->q[p][1] = Ac_Qlookup[0][E->qidx];
+    E->q[p][0] = Dc_Qlookup[(bd - 8) >> 1][E->qidx];
+    E->q[p][1] = Ac_Qlookup[(bd - 8) >> 1][E->qidx];
   }
   {
     int64_t aq = E->q[0][1];
@@ -3612,7 +3627,7 @@ int pd_av1_encode(const pd_av1_enc_cfg *cfg, const uint8_t *const plane[3],
     }
   if (!E->lossless) {
     if (E->sp.lf) {
-      int aq = E->q[0][1];
+      int aq = E->q[0][1] >> (bd - 8);
       int guess = clip3(0, 63, (aq * 20723 + 1015158) >> 18);
       int ly = lf_search(E, 0, guess);
       f->lfl[0] = f->lfl[1] = ly;
