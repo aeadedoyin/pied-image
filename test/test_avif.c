@@ -791,6 +791,19 @@ static void test_palette(void) {
     run_case(&cases[i], NULL, NULL);
 }
 
+static void test_tiny(void) {
+  const tcase_t cases[] = {
+      {"tiny_1x1", 1, 1, 16384, 3, 8, 0, 60, 0, 0, 9, 0, 8},
+      {"tiny_3x2_420", 3, 2, 16384, 4, 8, 1, 60, 0, 420, 9, 0, 8},
+      {"tiny_9x5_422", 9, 5, 16384, 3, 16, 4, 60, 0, 422, 9, 0, 10},
+      {"tiny_70x1", 70, 1, 16384, 1, 8, 0, 40, 0, 0, 9, 0, 8},
+      {"tiny_1x70", 1, 70, 16384, 3, 8, 4, 40, 0, 0, 7, 0, 8},
+      {"tiny_grid", 5, 7, 2, 3, 8, 0, 50, 0, 420, 4, 0, 8},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    run_case(&cases[i], NULL, NULL);
+}
+
 /* oracle checks on existing files: avif_t check a.avif ... */
 static void check_files(int n, char **paths) {
   for (int i = 0; i < n; i++) {
@@ -844,6 +857,8 @@ int main(int argc, char **argv) {
     test_depth();
   if (!only || !strcmp(only, "palette"))
     test_palette();
+  if (!only || !strcmp(only, "tiny"))
+    test_tiny();
   if (!only || !strcmp(only, "lr"))
     test_lr();
   printf("%d passed, %d failed\n", g_pass, g_fail);
