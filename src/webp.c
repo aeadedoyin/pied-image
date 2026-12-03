@@ -5707,7 +5707,7 @@ static int venc_pick_filter(venc *E) {
 
 /* Finer chroma steps than luma: RGB error is sensitive to chroma. */
 #define UV_DQ_DC (-6)
-#define UV_DQ_AC (-6)
+#define UV_DQ_AC (-3)
 
 static void venc_setq(vqm *Q, int qi) {
   qi = qi < 0 ? 0 : qi > 127 ? 127 : qi;
@@ -5728,7 +5728,7 @@ static void venc_setq(vqm *Q, int qi) {
     }
   float qa = (float)Q->q[0][1];
   Q->lam16 = Q->lam4 = 0.02f * qa * qa;
-  Q->lamuv = 0.0075f * (float)(Q->q[2][1] * Q->q[2][1]);
+  Q->lamuv = 0.01f * (float)(Q->q[2][1] * Q->q[2][1]);
 }
 
 /* Spatial-activity segmentation: smooth areas get finer quantizers. */
