@@ -1038,29 +1038,50 @@ static int cmp_u32(const void *a, const void *b) {
   return x < y ? -1 : x > y;
 }
 
-int pd_gif_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
-  if (img->width > 65535 || img->height > 65535) return PD_ERR_LIMIT;
-  pd_options dflt = {90, 6, 0, 0, 0, 0, 0};
-  if (!o) o = &dflt;
-  pd_image rgba;
-  int err = pd_image_convert(img, 4, 8, &rgba);
-  if (err) return err;
-  uint32_t w = img->width, h = img->height;
-  size_t npix = (size_t)w * h;
-  uint8_t *idx = (uint8_t *)malloc(npix);
-  if (!idx) {
-    pd_image_free(&rgba);
-    return PD_ERR_NOMEM;
+static void map_exact(const uint8_t *rgba, size_t npix, const uint32_t *cols,
+                      int nc, int tix, uint8_t *idx) {
+  for (size_t i = 0; i < npix; i++) {
+    const uint8_t *p = rgba + i * 4;
+    if (p[3] < 128) {
+      idx[i] = (uint8_t)tix;
+      continue;
+    }
+    uint32_t c = (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+    int lo = 0, hi = nc - 1;
+    while (lo < hi) {
+      int mid = (lo + hi) / 2;
+      if (cols[mid] < c)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    idx[i] = (uint8_t)lo;
   }
+}
+
+static void cols_to_pal(const uint32_t *cols, int nc, uint8_t *pal) {
+  for (int i = 0; i < nc; i++) {
+    pal[i * 3] = (uint8_t)(cols[i] >> 16);
+    pal[i * 3 + 1] = (uint8_t)(cols[i] >> 8);
+    pal[i * 3 + 2] = (uint8_t)cols[i];
+  }
+}
+
+/* Exact palette when the colors fit, else quantized and dithered by quality.
+ * Alpha below 128 maps to a black entry *tix (-1 when unused). */
+static int palettize(const uint8_t *rgba, uint32_t w, uint32_t h,
+                     int quality, uint8_t *pal, int *npal_out, int *tix_out,
+                     uint8_t *idx) {
+  size_t npix = (size_t)w * h;
   int has_t = 0;
   for (size_t i = 0; i < npix; i++)
-    if (rgba.pixels[i * 4 + 3] < 128) {
+    if (rgba[i * 4 + 3] < 128) {
       has_t = 1;
       break;
     }
+  pd_image view = {w, h, 4, 8, (uint8_t *)rgba, NULL, 0};
   pd_image_info info;
-  pd_image_analyze(&rgba, &info);
-  uint8_t pal[768];
+  pd_image_analyze(&view, &info);
   int npal = 0, tix = -1;
   if (info.ncolors <= 256) {
     uint32_t cols[256];
@@ -1075,63 +1096,346 @@ int pd_gif_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
     for (int i = 0; i < nc; i++)
       if (!k || cols[k - 1] != cols[i]) cols[k++] = cols[i];
     nc = k;
-    for (int i = 0; i < nc; i++) {
-      pal[i * 3] = (uint8_t)(cols[i] >> 16);
-      pal[i * 3 + 1] = (uint8_t)(cols[i] >> 8);
-      pal[i * 3 + 2] = (uint8_t)cols[i];
-    }
+    cols_to_pal(cols, nc, pal);
     npal = nc;
     if (has_t) {
       tix = npal;
       pal[npal * 3] = pal[npal * 3 + 1] = pal[npal * 3 + 2] = 0;
       npal++;
     }
-    for (size_t i = 0; i < npix; i++) {
-      const uint8_t *p = rgba.pixels + i * 4;
-      if (p[3] < 128) {
-        idx[i] = (uint8_t)tix;
-        continue;
-      }
-      uint32_t c = (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
-      int lo = 0, hi = nc - 1;
-      while (lo < hi) {
-        int mid = (lo + hi) / 2;
-        if (cols[mid] < c)
-          lo = mid + 1;
-        else
-          hi = mid;
-      }
-      idx[i] = (uint8_t)lo;
-    }
+    map_exact(rgba, npix, cols, nc, tix, idx);
   } else {
     int maxc = has_t ? 255 : 256;
-    npal = quantize(rgba.pixels, npix, maxc, pal);
-    if (npal < 0) {
-      err = PD_ERR_NOMEM;
-      goto done;
-    }
-    int q = o->quality;
+    npal = quantize(rgba, npix, maxc, pal);
+    if (npal < 0) return PD_ERR_NOMEM;
+    int q = quality;
     int strength = q <= 40 ? 0 : q >= 100 ? 4096 : (q - 40) * 4096 / 60;
     if (has_t) {
       tix = npal;
       pal[npal * 3] = pal[npal * 3 + 1] = pal[npal * 3 + 2] = 0;
       npal++;
     }
-    err = map_pixels(rgba.pixels, w, h, pal, has_t ? npal - 1 : npal, tix,
-                     strength, idx);
-    if (err) goto done;
+    int err = map_pixels(rgba, w, h, pal, has_t ? npal - 1 : npal, tix,
+                         strength, idx);
+    if (err) return err;
   }
   if (!npal) {
     pal[0] = pal[1] = pal[2] = 0;
     npal = 1;
   }
-  err = write_gif(out, w, h, pal, npal, tix, idx, o->effort, o->threads);
-done:
+  *npal_out = npal;
+  *tix_out = tix;
+  return PD_OK;
+}
+
+int pd_gif_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
+  if (img->width > 65535 || img->height > 65535) return PD_ERR_LIMIT;
+  pd_options dflt = {90, 6, 0, 0, 0, 0, 0};
+  if (!o) o = &dflt;
+  pd_image rgba;
+  int err = pd_image_convert(img, 4, 8, &rgba);
+  if (err) return err;
+  uint32_t w = img->width, h = img->height;
+  uint8_t *idx = (uint8_t *)malloc((size_t)w * h);
+  uint8_t pal[768];
+  int npal = 0, tix = -1;
+  if (!idx) err = PD_ERR_NOMEM;
+  else err = palettize(rgba.pixels, w, h, o->quality, pal, &npal, &tix, idx);
+  if (!err)
+    err = write_gif(out, w, h, pal, npal, tix, idx, o->effort, o->threads);
   free(idx);
   pd_image_free(&rgba);
   return err;
 }
 
+
+typedef struct {
+  uint32_t r[4]; /* x, y, w, h */
+  uint32_t delay; /* centiseconds */
+  int dispose;
+  uint8_t *rgba; /* rect pixels; alpha 0 keeps what is underneath */
+  int npal, tix, local;
+  uint8_t pal[768];
+  pd_buf enc;
+  int err;
+} anim_frame;
+
+typedef struct {
+  anim_frame *f;
+  const uint32_t *gcols;
+  int gnc, gtix, quality, effort, threads;
+} anim_ctx;
+
+static void anim_encode_frame(void *vctx, int i) {
+  anim_ctx *c = (anim_ctx *)vctx;
+  anim_frame *f = &c->f[i];
+  size_t npix = (size_t)f->r[2] * f->r[3];
+  uint8_t *idx = (uint8_t *)malloc(npix);
+  if (!idx) {
+    f->err = PD_ERR_NOMEM;
+    return;
+  }
+  if (c->gcols) {
+    map_exact(f->rgba, npix, c->gcols, c->gnc, c->gtix, idx);
+    f->npal = c->gnc + (c->gtix >= 0);
+    f->tix = c->gtix;
+  } else {
+    f->local = 1;
+    f->err = palettize(f->rgba, f->r[2], f->r[3], c->quality, f->pal, &f->npal,
+                       &f->tix, idx);
+  }
+  if (!f->err) {
+    int bits = 1;
+    while ((1 << bits) < f->npal) bits++;
+    int mcs = bits < 2 ? 2 : bits;
+    f->err = pd_buf_u8(&f->enc, (uint8_t)mcs);
+    if (!f->err)
+      f->err = best_lzw(idx, npix, mcs, c->effort, c->threads, &f->enc);
+  }
+  free(idx);
+}
+
+static int px_eq(const uint8_t *a, const uint8_t *b) {
+  return !memcmp(a, b, 4);
+}
+
+/* Bounding box of pixels where a and b differ; returns 0 when none do. */
+static int diff_box(const uint8_t *a, const uint8_t *b, uint32_t w,
+                    uint32_t h, uint32_t *box) {
+  uint32_t x0 = w, y0 = h, x1 = 0, y1 = 0;
+  for (uint32_t y = 0; y < h; y++) {
+    const uint8_t *pa = a + (size_t)y * w * 4, *pb = b + (size_t)y * w * 4;
+    if (!memcmp(pa, pb, (size_t)w * 4)) continue;
+    uint32_t l = 0, r = w - 1;
+    while (px_eq(pa + l * 4, pb + l * 4)) l++;
+    while (px_eq(pa + r * 4, pb + r * 4)) r--;
+    if (l < x0) x0 = l;
+    if (r > x1) x1 = r;
+    if (y < y0) y0 = y;
+    y1 = y;
+  }
+  if (x0 > x1 || y0 > y1) return 0;
+  box[0] = x0;
+  box[1] = y0;
+  box[2] = x1 - x0 + 1;
+  box[3] = y1 - y0 + 1;
+  return 1;
+}
+
+static void box_union(uint32_t *a, const uint32_t *b) {
+  uint32_t x1 = a[0] + a[2] > b[0] + b[2] ? a[0] + a[2] : b[0] + b[2];
+  uint32_t y1 = a[1] + a[3] > b[1] + b[3] ? a[1] + a[3] : b[1] + b[3];
+  a[0] = a[0] < b[0] ? a[0] : b[0];
+  a[1] = a[1] < b[1] ? a[1] : b[1];
+  a[2] = x1 - a[0];
+  a[3] = y1 - a[1];
+}
+
+/* Fills the rect of target, marking pixels equal to base as keep. */
+static uint8_t *cut_rect(const uint8_t *target, const uint8_t *base,
+                         uint32_t cw, const uint32_t *r) {
+  uint8_t *o = (uint8_t *)malloc((size_t)r[2] * r[3] * 4);
+  if (!o) return NULL;
+  for (uint32_t y = 0; y < r[3]; y++)
+    for (uint32_t x = 0; x < r[2]; x++) {
+      size_t s = ((size_t)(r[1] + y) * cw + r[0] + x) * 4;
+      uint8_t *d = o + ((size_t)y * r[2] + x) * 4;
+      if (px_eq(target + s, base + s))
+        memset(d, 0, 4);
+      else
+        memcpy(d, target + s, 4);
+    }
+  return o;
+}
+
+/* GIF alpha is binary: below 128 becomes fully transparent black. */
+static void binarize(uint8_t *rgba, size_t npix) {
+  for (size_t i = 0; i < npix; i++, rgba += 4) {
+    if (rgba[3] < 128)
+      memset(rgba, 0, 4);
+    else
+      rgba[3] = 255;
+  }
+}
+
+/* Sorted opaque colors; -1 beyond 255 leaves room for a transparent index. */
+static int add_colors(const uint8_t *rgba, size_t npix, uint32_t *set,
+                      int n) {
+  uint32_t last = 0xffffffffu;
+  for (size_t i = 0; i < npix; i++, rgba += 4) {
+    if (!rgba[3]) continue;
+    uint32_t c = (uint32_t)rgba[0] << 16 | (uint32_t)rgba[1] << 8 | rgba[2];
+    if (c == last) continue;
+    last = c;
+    int lo = 0, hi = n;
+    while (lo < hi) {
+      int mid = (lo + hi) / 2;
+      if (set[mid] < c)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    if (lo < n && set[lo] == c) continue;
+    if (n == 255) return -1;
+    memmove(set + lo + 1, set + lo, sizeof(uint32_t) * (size_t)(n - lo));
+    set[lo] = c;
+    n++;
+  }
+  return n;
+}
+
+static int write_anim(pd_buf *out, const pd_anim *a, const anim_frame *fr,
+                      int nfr, const uint32_t *gcols, int gnc, int gtix) {
+  int gbits = 0;
+  if (gcols) {
+    gbits = 1;
+    while ((1 << gbits) < gnc + (gtix >= 0)) gbits++;
+  }
+  int err = pd_buf_put(out, "GIF89a", 6);
+  err |= pd_buf_le16(out, a->width);
+  err |= pd_buf_le16(out, a->height);
+  err |= pd_buf_u8(out, (uint8_t)(gcols ? 0xf0 | (gbits - 1) : 0x70));
+  err |= pd_buf_u8(out, 0);
+  err |= pd_buf_u8(out, 0);
+  if (gcols) {
+    uint8_t pal[768] = {0};
+    cols_to_pal(gcols, gnc, pal);
+    err |= pd_buf_put(out, pal, (size_t)3 << gbits);
+  }
+  if (a->loop != 1) {
+    uint32_t l = a->loop ? a->loop - 1 : 0;
+    if (l > 65535) l = 65535;
+    uint8_t app[19] = {0x21, 0xff, 11, 'N', 'E', 'T', 'S', 'C', 'A', 'P',
+                       'E', '2', '.', '0', 3, 1, (uint8_t)l,
+                       (uint8_t)(l >> 8), 0};
+    err |= pd_buf_put(out, app, sizeof(app));
+  }
+  for (int i = 0; i < nfr && !err; i++) {
+    const anim_frame *f = &fr[i];
+    uint8_t gce[8] = {0x21, 0xf9, 4,
+                      (uint8_t)(f->dispose << 2 | (f->tix >= 0)),
+                      (uint8_t)f->delay, (uint8_t)(f->delay >> 8),
+                      (uint8_t)(f->tix >= 0 ? f->tix : 0), 0};
+    err |= pd_buf_put(out, gce, 8);
+    int lbits = 1;
+    while ((1 << lbits) < f->npal) lbits++;
+    uint8_t desc[10] = {0x2c};
+    for (int k = 0; k < 4; k++) {
+      desc[1 + k * 2] = (uint8_t)f->r[k];
+      desc[2 + k * 2] = (uint8_t)(f->r[k] >> 8);
+    }
+    desc[9] = (uint8_t)(f->local ? 0x80 | (lbits - 1) : 0);
+    err |= pd_buf_put(out, desc, 10);
+    if (f->local) {
+      uint8_t pal[768] = {0};
+      memcpy(pal, f->pal, (size_t)f->npal * 3);
+      err |= pd_buf_put(out, pal, (size_t)3 << lbits);
+    }
+    err |= pd_buf_put(out, f->enc.p, f->enc.n);
+  }
+  err |= pd_buf_u8(out, 0x3b);
+  return err ? PD_ERR_NOMEM : PD_OK;
+}
+
+int pd_gif_encode_anim(const pd_anim *a, const pd_options *o, pd_buf *out) {
+  if (!a->count || !a->width || !a->height) return PD_ERR_ARG;
+  if (a->width > 65535 || a->height > 65535) return PD_ERR_LIMIT;
+  pd_options dflt = {90, 6, 0, 0, 0, 0, 0};
+  if (!o) o = &dflt;
+  uint32_t cw = a->width, ch = a->height;
+  size_t npix = (size_t)cw * ch, cbytes = npix * 4;
+  anim_frame *fr = (anim_frame *)calloc(a->count, sizeof(anim_frame));
+  /* the pending frame's rect can still grow, so its base and target stay */
+  uint8_t *shown = (uint8_t *)calloc(npix, 4);
+  uint8_t *pbase = (uint8_t *)calloc(npix, 4);
+  uint8_t *base = (uint8_t *)malloc(cbytes);
+  uint8_t *cur = (uint8_t *)malloc(cbytes);
+  uint32_t gcols[256];
+  int gnc = 0, nfr = 0, err = PD_OK;
+  if (!fr || !shown || !pbase || !base || !cur) {
+    err = PD_ERR_NOMEM;
+    goto done;
+  }
+  for (uint32_t i = 0; i < a->count; i++) {
+    pd_image tmp;
+    const uint8_t *px;
+    if ((err = pd_anim_rgba(a, i, &tmp, &px))) goto done;
+    memcpy(cur, px, cbytes);
+    pd_image_free(&tmp);
+    binarize(cur, npix);
+    uint32_t delay = (a->frames[i].duration + 5) / 10;
+    if (delay > 65535) delay = 65535;
+    anim_frame *prev = nfr ? &fr[nfr - 1] : NULL;
+    if (prev && prev->delay + delay <= 65535 && !memcmp(cur, shown, cbytes)) {
+      prev->delay += delay;
+      continue;
+    }
+    memcpy(base, shown, cbytes);
+    if (prev) {
+      uint32_t clr[4] = {0, 0, 0, 0};
+      for (size_t p = 0; p < npix; p++)
+        if (shown[p * 4 + 3] && !cur[p * 4 + 3]) {
+          uint32_t pt[4] = {(uint32_t)(p % cw), (uint32_t)(p / cw), 1, 1};
+          if (!clr[2]) memcpy(clr, pt, sizeof(pt));
+          else box_union(clr, pt);
+        }
+      if (clr[2]) {
+        box_union(prev->r, clr);
+        prev->dispose = 2;
+        clear_rect(base, cw, ch, prev->r);
+      }
+      if (!(prev->rgba = cut_rect(shown, pbase, cw, prev->r))) {
+        err = PD_ERR_NOMEM;
+        goto done;
+      }
+    }
+    uint32_t box[4] = {0, 0, 1, 1};
+    diff_box(base, cur, cw, ch, box);
+    anim_frame *f = &fr[nfr++];
+    memcpy(f->r, box, sizeof(box));
+    f->delay = delay;
+    f->dispose = 1;
+    f->tix = -1;
+    uint8_t *t = pbase;
+    pbase = base;
+    base = t;
+    t = shown;
+    shown = cur;
+    cur = t;
+  }
+  anim_frame *last = &fr[nfr - 1];
+  if (!(last->rgba = cut_rect(shown, pbase, cw, last->r))) {
+    err = PD_ERR_NOMEM;
+    goto done;
+  }
+  int has_t = 0;
+  for (int i = 0; i < nfr && gnc >= 0; i++) {
+    size_t n = (size_t)fr[i].r[2] * fr[i].r[3];
+    for (size_t k = 0; k < n && !has_t; k++) has_t = !fr[i].rgba[k * 4 + 3];
+    gnc = add_colors(fr[i].rgba, n, gcols, gnc);
+  }
+  int gtix = gnc >= 0 && has_t ? gnc : -1;
+  anim_ctx ctx = {fr, gnc >= 0 ? gcols : NULL, gnc, gtix, o->quality,
+                  o->effort, nfr == 1 ? o->threads : 1};
+  pd_parallel_for(nfr, o->threads, anim_encode_frame, &ctx);
+  for (int i = 0; i < nfr; i++)
+    if (fr[i].err) {
+      err = fr[i].err;
+      goto done;
+    }
+  err = write_anim(out, a, fr, nfr, ctx.gcols, gnc, gtix);
+done:
+  free(shown);
+  free(pbase);
+  free(base);
+  free(cur);
+  for (int i = 0; i < nfr; i++) {
+    free(fr[i].rgba);
+    pd_buf_free(&fr[i].enc);
+  }
+  free(fr);
+  return err;
+}
 
 typedef struct {
   size_t desc_pos, data_pos, data_end;

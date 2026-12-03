@@ -78,6 +78,21 @@ int pd_anim_from_image(pd_anim *a, pd_image *img) {
   return PD_OK;
 }
 
+int pd_anim_rgba(const pd_anim *a, uint32_t i, pd_image *dst,
+                 const uint8_t **px) {
+  const pd_image *img = &a->frames[i].image;
+  memset(dst, 0, sizeof(*dst));
+  if (!img->pixels || img->width != a->width || img->height != a->height)
+    return PD_ERR_ARG;
+  if (img->channels == 4 && img->depth == 8) {
+    *px = img->pixels;
+    return PD_OK;
+  }
+  int err = pd_image_convert(img, 4, 8, dst);
+  *px = dst->pixels;
+  return err;
+}
+
 size_t pd_image_stride(const pd_image *img) {
   return (size_t)img->width * img->channels * (img->depth / 8);
 }

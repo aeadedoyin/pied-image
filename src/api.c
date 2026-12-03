@@ -166,6 +166,24 @@ int pd_encode(const pd_image *img, pd_format f, const pd_options *o,
   return finish(&b, err, out, len);
 }
 
+int pd_encode_anim(const pd_anim *a, pd_format f, const pd_options *o,
+                   uint8_t **out, size_t *len) {
+  if (!a || !a->count || !a->frames || !out || !len) return PD_ERR_ARG;
+  if ((unsigned)f >= PD_FMT_COUNT || !codecs[f].enc) return PD_ERR_UNSUPPORTED;
+  pd_options tmp;
+  o = opts(o, &tmp);
+  if (a->count == 1 || f != PD_FMT_GIF) {
+    pd_image first = a->frames[0].image;
+    if (!first.icc_len) {
+      first.icc = a->icc;
+      first.icc_len = a->icc_len;
+    }
+    return pd_encode(&first, f, o, out, len);
+  }
+  pd_buf b = {0};
+  return finish(&b, pd_gif_encode_anim(a, o, &b), out, len);
+}
+
 int pd_optimize(const uint8_t *d, size_t n, const pd_options *o,
                 uint8_t **out, size_t *len) {
   if (!d || !out || !len) return PD_ERR_ARG;

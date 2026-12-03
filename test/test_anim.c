@@ -369,6 +369,117 @@ static void dump(const char *file) {
   pd_anim_free(&a);
 }
 
+static void binarize(uint8_t *p, size_t npix) {
+  for (size_t i = 0; i < npix; i++, p += 4)
+    if (p[3] < 128)
+      memset(p, 0, 4);
+    else
+      p[3] = 255;
+}
+
+/* Source frames (alpha cut at 128, repeats folded) vs the re-decoded GIF. */
+static void gif_roundtrip(const char *src, const char *name, double min_psnr,
+                          const pd_options *o) {
+  size_t n;
+  uint8_t *d = read_file(src, &n);
+  pd_anim a, b;
+  if (!d || pd_decode_anim(d, n, &a)) {
+    check(0, "gif rt %s: cannot read source", name);
+    free(d);
+    return;
+  }
+  free(d);
+  uint8_t *gif;
+  size_t glen;
+  int err = pd_encode_anim(&a, PD_FMT_GIF, o, &gif, &glen);
+  if (err || pd_decode_anim(gif, glen, &b)) {
+    check(0, "gif rt %s: encode err=%d", name, err);
+    pd_anim_free(&a);
+    if (!err) pd_free(gif);
+    return;
+  }
+  char path[512];
+  snprintf(path, sizeof(path), OUT "rt_%s.gif", name);
+  write_file(path, gif, glen);
+  pd_free(gif);
+  size_t np = (size_t)a.width * a.height;
+  uint8_t *prev = (uint8_t *)malloc(np * 4), *cur = (uint8_t *)malloc(np * 4);
+  int worst = 0, bad = b.width != a.width || b.height != a.height;
+  double low = 99;
+  uint32_t j = 0, ta = 0, tb = 0;
+  for (uint32_t i = 0; i < a.count && !bad; i++) {
+    pd_image t;
+    pd_image_convert(&a.frames[i].image, 4, 8, &t);
+    memcpy(cur, t.pixels, np * 4);
+    pd_image_free(&t);
+    binarize(cur, np);
+    ta += (a.frames[i].duration + 5) / 10;
+    if (i && !memcmp(cur, prev, np * 4)) continue;
+    if (i) j++;
+    if (j >= b.count) {
+      bad = 1;
+      break;
+    }
+    int m = rgba_diff(cur, b.frames[j].image.pixels, np);
+    double ps = rgba_psnr(cur, b.frames[j].image.pixels, np);
+    if (m > worst) worst = m;
+    if (ps < low) low = ps;
+    memcpy(prev, cur, np * 4);
+  }
+  for (uint32_t k = 0; k < b.count; k++) tb += b.frames[k].duration / 10;
+  bad |= j + 1 != b.count || ta != tb || a.loop != b.loop;
+  check(!bad && (min_psnr ? low >= min_psnr : !worst),
+        "gif rt %s: %u -> %u frames, %zu bytes (maxdiff %d, psnr %.1f)", name,
+        a.count, b.count, glen, worst, low);
+  free(prev);
+  free(cur);
+  pd_anim_free(&a);
+  pd_anim_free(&b);
+  cmp_coalesce(path, 0, 0);
+}
+
+static void synth_anim(void) {
+  pd_anim a;
+  memset(&a, 0, sizeof(a));
+  a.width = 40;
+  a.height = 30;
+  a.loop = 5;
+  uint8_t *c = (uint8_t *)calloc(40 * 30, 4);
+  for (int f = 0; f < 6; f++) {
+    memset(c, 0, 40 * 30 * 4);
+    int k = f == 3 ? 2 : f;
+    if (f != 4)
+      for (int y = 5; y < 15; y++)
+        for (int x = 4 * k; x < 4 * k + 10; x++) {
+          uint8_t *p = c + (y * 40 + x) * 4;
+          p[0] = (uint8_t)(60 * k);
+          p[1] = 200;
+          p[2] = (uint8_t)(x * 6);
+          p[3] = 255;
+        }
+    pd_anim_push(&a, c, 30 + 10 * (uint32_t)f);
+  }
+  uint8_t *out;
+  size_t len;
+  if (!pd_encode_anim(&a, PD_FMT_GIF, NULL, &out, &len)) {
+    write_file(OUT "s_move.gif", out, len);
+    pd_free(out);
+  }
+  free(c);
+  pd_anim_free(&a);
+}
+
+static void gif_encode_tests(void) {
+  synth_anim();
+  gif_roundtrip(OUT "s_move.gif", "s_move", 0, NULL);
+  gif_roundtrip(OUT "a_opt.gif", "a_opt", 0, NULL);
+  gif_roundtrip(OUT "a_bg.gif", "a_bg", 0, NULL);
+  gif_roundtrip(OUT "a_prev.gif", "a_prev", 0, NULL);
+  gif_roundtrip(OUT "w_minsize.webp", "w_minsize", 30, NULL);
+  gif_roundtrip(OUT "w_opt_lossy.webp", "w_opt_lossy", 28, NULL);
+  gif_roundtrip("test/out/formats/o_anim_opt.gif", "o_anim_opt", 0, NULL);
+}
+
 int main(int argc, char **argv) {
   if (argc >= 4 && !strcmp(argv[1], "cmp")) {
     pd_image x, y;
@@ -391,6 +502,7 @@ int main(int argc, char **argv) {
     fuzz(OUT "a_opt.gif", 3000);
     fuzz(OUT "a_prev.gif", 3000);
   }
+  if (argc < 2 || !strcmp(argv[1], "gifenc")) gif_encode_tests();
   if (argc < 2 || !strcmp(argv[1], "webp")) {
     make_webp_inputs();
     webp_decode_tests();
