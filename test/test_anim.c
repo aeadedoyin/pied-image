@@ -167,8 +167,15 @@ static void cmp_coalesce(const char *file, double min_psnr, int ff) {
       break;
     }
     size_t np = (size_t)a.width * a.height;
-    int m = rgba_diff(a.frames[i].image.pixels, ref.pixels, np);
-    double ps = rgba_psnr(a.frames[i].image.pixels, ref.pixels, np);
+    pd_image mine;
+    if (pd_image_convert(&a.frames[i].image, 4, 8, &mine)) {
+      bad = 1;
+      pd_image_free(&ref);
+      break;
+    }
+    int m = rgba_diff(mine.pixels, ref.pixels, np);
+    double ps = rgba_psnr(mine.pixels, ref.pixels, np);
+    pd_image_free(&mine);
     if (m > worst) worst = m;
     if (ps < low) low = ps;
     if (!ff && i < 256 && cs[i] >= 0 &&
@@ -422,8 +429,14 @@ static void roundtrip(const char *src, const char *name, pd_format fmt,
       bad = 1;
       break;
     }
-    int m = rgba_diff(cur, b.frames[j].image.pixels, np);
-    double ps = rgba_psnr(cur, b.frames[j].image.pixels, np);
+    pd_image got;
+    if (pd_image_convert(&b.frames[j].image, 4, 8, &got)) {
+      bad = 1;
+      break;
+    }
+    int m = rgba_diff(cur, got.pixels, np);
+    double ps = rgba_psnr(cur, got.pixels, np);
+    pd_image_free(&got);
     if (m > worst) worst = m;
     if (ps < low) low = ps;
     if (!gif && min_psnr) {

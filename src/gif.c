@@ -472,6 +472,8 @@ static int gif_decode(const uint8_t *d, size_t n, gif_dec *g, pd_anim *anim,
   }
 }
 
+static int shrink_rgba(pd_image *canvas, pd_image *out);
+
 int pd_gif_decode(const uint8_t *d, size_t n, pd_image *out) {
   memset(out, 0, sizeof(*out));
   gif_dec g;
@@ -485,19 +487,25 @@ int pd_gif_decode(const uint8_t *d, size_t n, pd_image *out) {
   pd_image canvas = {sw, sh, 4, 8, g.canvas, NULL, 0};
   g.canvas = NULL;
   gif_dec_free(&g);
-  int alpha = 0, gray = 1;
+  return shrink_rgba(&canvas, out);
+}
+
+/* Drops alpha and color channels the pixels do not use; frees canvas. */
+static int shrink_rgba(pd_image *canvas, pd_image *out) {
+  uint32_t sw = canvas->width, sh = canvas->height;
+  int alpha = 0, gray = 1, err = PD_OK;
   size_t npix = (size_t)sw * sh;
   for (size_t i = 0; i < npix; i++) {
-    const uint8_t *q = canvas.pixels + i * 4;
+    const uint8_t *q = canvas->pixels + i * 4;
     if (q[3] != 255) alpha = 1;
     if (q[0] != q[1] || q[1] != q[2]) gray = 0;
   }
   uint32_t ch = gray ? (alpha ? 2 : 1) : (alpha ? 4 : 3);
   if (ch == 4) {
-    *out = canvas;
+    *out = *canvas;
   } else {
-    err = pd_image_convert(&canvas, ch, 8, out);
-    pd_image_free(&canvas);
+    err = pd_image_convert(canvas, ch, 8, out);
+    pd_image_free(canvas);
   }
   return err;
 }
@@ -509,6 +517,10 @@ int pd_gif_decode_anim(const uint8_t *d, size_t n, pd_anim *out) {
   uint32_t sw = 0, sh = 0;
   int err = gif_decode(d, n, &g, out, &sw, &sh);
   gif_dec_free(&g);
+  if (!err && out->count == 1) {
+    pd_image canvas = out->frames[0].image;
+    err = shrink_rgba(&canvas, &out->frames[0].image);
+  }
   if (err) pd_anim_free(out);
   return err;
 }
