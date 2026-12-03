@@ -5342,6 +5342,7 @@ static void enc_mb(venc *E, int mbx, int mby, uint8_t *lnz, uint8_t *il) {
   int16_t lev4[16][16];
   int8_t last4[16];
   uint8_t wb4[17 * BPS];
+  int i4rd = E->rdq && E->effort >= 8;
   if (E->i4modes > 0) {
     memcpy(wb4, ybuf, sizeof(wb4));
     uint8_t *q0 = wb4 + BPS + 8;
@@ -5366,6 +5367,9 @@ static void enc_mb(venc *E, int mbx, int mby, uint8_t *lnz, uint8_t *il) {
         int16_t coef[16], lev[16], dq[16];
         fdct4(src, (int)ys, dst, coef);
         int last = quant_blk(coef, 0, Q, 0, lev, dq);
+        if (i4rd)
+          last = rd_requant(coef, 0, Q, 0, 3, tz[bx] + lz[by], Q->lam4, 0.25f,
+                            &ts, lev, dq, last);
         uint8_t rec[4 * BPS];
         for (int y = 0; y < 4; y++) memcpy(rec + y * BPS, dst + y * BPS, 4);
         if (last >= 0) idct_add(dq, rec);
@@ -5382,7 +5386,7 @@ static void enc_mb(venc *E, int mbx, int mby, uint8_t *lnz, uint8_t *il) {
           last4[n] = (int8_t)last;
         }
       }
-      if (E->rdq) {
+      if (E->rdq && !i4rd) {
         pred4(dst, bmode);
         int16_t coef[16], dq[16];
         fdct4(src, (int)ys, dst, coef);
