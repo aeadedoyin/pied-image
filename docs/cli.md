@@ -27,3 +27,5 @@ pied bench photo.png
 - `--strip` keeps the PNG color chunks (sRGB, gAMA, cHRM, iCCP), because
   dropping them changes how the image looks.
 - `optimize` never returns a larger file than the input unless `--strip` is set.
+- `convert` between GIF and WebP keeps every frame; other output formats get
+  the first frame. `info` lists the frame count of animations.

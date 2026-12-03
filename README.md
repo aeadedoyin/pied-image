@@ -4,7 +4,7 @@ A zero-dependency image codec, converter and lossless optimizer in C. One build
 gives you a CLI and a native addon for Node.js and Bun.
 
 - Reads and writes PNG, JPEG, WebP, AVIF, GIF, TIFF, BMP, TGA, PNM, QOI, ICO
-  and ICNS. Reads HEIC.
+  and ICNS, including animated GIF and WebP. Reads HEIC.
 - Shrinks PNG, JPEG and GIF files losslessly, using every core.
 - Includes PIED, its own lossless format, which is smaller than JPEG XL on
   most of our test images.
