@@ -6418,12 +6418,21 @@ static int has_lossy_chunk(const uint8_t *p, const uint8_t *end, int top) {
 /* Lossless sources stay lossless. */
 int pd_webp_optimize(const uint8_t *d, size_t n, const pd_options *o,
                      pd_buf *out) {
-  pd_image img;
-  int err = pd_webp_decode(d, n, &img);
+  pd_anim a;
+  int err = pd_webp_decode_anim(d, n, &a);
   if (err) return err;
   pd_options eo = *o;
   if (n >= 12 && !has_lossy_chunk(d + 12, d + n, 1)) eo.lossless = 1;
-  err = pd_webp_encode(&img, &eo, out);
-  pd_image_free(&img);
+  if (a.count > 1) {
+    err = pd_webp_encode_anim(&a, &eo, out);
+  } else {
+    pd_image *img = &a.frames[0].image;
+    img->icc = a.icc;
+    img->icc_len = a.icc_len;
+    a.icc = NULL;
+    a.icc_len = 0;
+    err = pd_webp_encode(img, &eo, out);
+  }
+  pd_anim_free(&a);
   return err;
 }

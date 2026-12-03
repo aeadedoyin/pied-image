@@ -521,6 +521,75 @@ static void encode_tests(void) {
   roundtrip(OUT "w_minsize.webp", "w_minsize_e9", PD_FMT_WEBP, 0, &ll);
 }
 
+/* Decodes x and y as animations and compares every frame. */
+static int same_frames(const uint8_t *x, size_t xn, const uint8_t *y,
+                       size_t yn, uint32_t *count, int *maxdiff) {
+  pd_anim a, b;
+  if (pd_decode_anim(x, xn, &a)) return 0;
+  if (pd_decode_anim(y, yn, &b)) {
+    pd_anim_free(&a);
+    return 0;
+  }
+  int ok = a.count == b.count && a.width == b.width && a.height == b.height;
+  *count = b.count;
+  *maxdiff = 0;
+  for (uint32_t i = 0; ok && i < a.count; i++) {
+    pd_image p, q;
+    pd_image_convert(&a.frames[i].image, 4, 8, &p);
+    pd_image_convert(&b.frames[i].image, 4, 8, &q);
+    int m = rgba_diff(p.pixels, q.pixels, (size_t)a.width * a.height);
+    if (m > *maxdiff) *maxdiff = m;
+    ok &= a.frames[i].duration == b.frames[i].duration;
+    pd_image_free(&p);
+    pd_image_free(&q);
+  }
+  ok &= a.loop == b.loop;
+  pd_anim_free(&a);
+  pd_anim_free(&b);
+  return ok;
+}
+
+static void api_tests(void) {
+  static const struct {
+    const char *file;
+    pd_format to;
+    uint32_t frames;
+  } conv[] = {{OUT "a_opt.gif", PD_FMT_WEBP, 4},
+              {OUT "w_opt_lossy.webp", PD_FMT_GIF, 4},
+              {OUT "w_img2webp.webp", PD_FMT_WEBP, 3},
+              {OUT "a_prev.gif", PD_FMT_PNG, 1}};
+  for (size_t i = 0; i < sizeof(conv) / sizeof(conv[0]); i++) {
+    size_t n, on;
+    uint8_t *d = read_file(conv[i].file, &n), *o;
+    pd_anim a;
+    int err = d ? pd_convert(d, n, conv[i].to, NULL, &o, &on) : -1;
+    uint32_t got = 0;
+    if (!err && !pd_decode_anim(o, on, &a)) {
+      got = a.count;
+      pd_anim_free(&a);
+    }
+    if (!err) pd_free(o);
+    check(got == conv[i].frames, "convert %s to %s keeps %u frames (%u)",
+          conv[i].file, pd_format_name(conv[i].to), conv[i].frames, got);
+    free(d);
+  }
+  static const char *opt[] = {OUT "w_opt_ll.webp", OUT "fr1.webp",
+                              OUT "w_minsize.webp", OUT "w_opt_lossy.webp"};
+  for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); i++) {
+    size_t n, on;
+    uint8_t *d = read_file(opt[i], &n), *o;
+    int err = d ? pd_optimize(d, n, NULL, &o, &on) : -1;
+    uint32_t cnt = 0;
+    int m = -1, lossy = strstr(opt[i], "lossy") != NULL;
+    int same = !err && same_frames(d, n, o, on, &cnt, &m);
+    check(same && (lossy || !m) && on <= n,
+          "optimize %s: %zu -> %zu bytes, %u frames, maxdiff %d", opt[i], n,
+          err ? 0 : on, cnt, m);
+    if (!err) pd_free(o);
+    free(d);
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc >= 4 && !strcmp(argv[1], "cmp")) {
     pd_image x, y;
@@ -544,6 +613,7 @@ int main(int argc, char **argv) {
     fuzz(OUT "a_prev.gif", 3000);
   }
   if (argc < 2 || !strcmp(argv[1], "enc")) encode_tests();
+  if (argc < 2 || !strcmp(argv[1], "api")) api_tests();
   if (argc < 2 || !strcmp(argv[1], "webp")) {
     make_webp_inputs();
     webp_decode_tests();

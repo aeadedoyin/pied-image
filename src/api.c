@@ -216,6 +216,16 @@ int pd_optimize(const uint8_t *d, size_t n, const pd_options *o,
 
 int pd_convert(const uint8_t *d, size_t n, pd_format f, const pd_options *o,
                uint8_t **out, size_t *len) {
+  pd_format src = pd_detect(d, n);
+  if ((src == PD_FMT_GIF || src == PD_FMT_WEBP) &&
+      (f == PD_FMT_GIF || f == PD_FMT_WEBP)) {
+    pd_anim a;
+    int err = pd_decode_anim(d, n, &a);
+    if (err) return err;
+    err = pd_encode_anim(&a, f, o, out, len);
+    pd_anim_free(&a);
+    return err;
+  }
   pd_image img;
   int err = pd_decode(d, n, &img);
   if (err) return err;
