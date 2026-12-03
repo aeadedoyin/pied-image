@@ -1801,8 +1801,8 @@ static int write_apng(const pd_anim *a, const png_repr *r, apng_frame *fr,
 
 /* One color type and palette must serve every frame, so it is chosen from
  * the pixels of all frame rects together. */
-static void apng_repr(const apng_frame *fr, int nfr, png_repr *r,
-                      uint8_t *all, size_t total) {
+static int apng_repr(const apng_frame *fr, int nfr, png_repr *r,
+                     uint8_t *all, size_t total) {
   size_t k = 0;
   for (int i = 0; i < nfr; i++) {
     size_t n = (size_t)fr[i].r[2] * fr[i].r[3] * 4;
@@ -1814,16 +1814,21 @@ static void apng_repr(const apng_frame *fr, int nfr, png_repr *r,
   pd_image_analyze(&view, &info);
   memset(r, 0, sizeof(*r));
   if (info.ncolors <= 256) {
-    make_palette(&view, &info, 0, r);
+    palstats st;
+    int err = pal_stats(&view, &info, 0, &st);
+    if (err) return err;
+    make_palette(&st, PAL_FREQ, r);
+    free(st.co);
     /* ffmpeg 9 misdraws sub-byte palette frames that do not fill the canvas */
     r->bd = 8;
-    return;
+    return PD_OK;
   }
   r->bd = 8;
   if (info.is_gray)
     r->ct = info.has_alpha ? 4 : 0;
   else
     r->ct = info.has_alpha ? 6 : 2;
+  return PD_OK;
 }
 
 static void zero_clear(uint8_t *px, size_t npix) {
@@ -1919,7 +1924,7 @@ int pd_png_encode_anim(const pd_anim *a, const pd_options *o, pd_buf *out) {
     err = PD_ERR_NOMEM;
     goto done;
   }
-  apng_repr(fr, nfr, &r, all, total);
+  if ((err = apng_repr(fr, nfr, &r, all, total))) goto done;
   apng_ctx ctx = {fr, &r, o->effort, 1};
   pd_parallel_for(nfr, o->threads, apng_compress, &ctx);
   for (int i = 0; i < nfr && !err; i++) err = fr[i].err;
