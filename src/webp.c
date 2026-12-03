@@ -5978,7 +5978,35 @@ static void sharp_uv_band(void *ctx, int bi) {
   free(eu);
 }
 
-static void venc_sharp_uv(venc *E, const uint32_t *argb) {
+static void sharp_y_band(void *ctx, int bi) {
+  const vsuv *j = (const vsuv *)ctx;
+  const venc *E = j->E;
+  const int w = E->w, h = E->h, ch = (h + 1) >> 1;
+  const size_t uvs = E->uvs;
+  int k0 = bi * j->band, k1 = k0 + j->band < ch ? k0 + j->band : ch;
+  uint8_t *rgb = (uint8_t *)malloc((size_t)w * 3);
+  for (int k = k0; k < k1 && rgb; k++) {
+    for (int r = 2 * k; r <= 2 * k + 1 && r < h; r++) {
+      int far = r & 1 ? (r + 1 < h ? k + 1 : k) : (k ? k - 1 : 0);
+      ups_pair(E->sy + (size_t)r * E->ys, NULL, E->su + (size_t)k * uvs,
+               E->sv + (size_t)k * uvs, E->su + (size_t)far * uvs,
+               E->sv + (size_t)far * uvs, rgb, NULL, w, 3);
+      const uint32_t *src = j->argb + (size_t)r * w;
+      uint8_t *yy = E->sy + (size_t)r * E->ys;
+      for (int x = 0; x < w; x++) {
+        uint32_t c = src[x];
+        const uint8_t *q = rgb + (size_t)x * 3;
+        int e = (int)((c >> 16) & 255) - q[0] + (int)((c >> 8) & 255) - q[1] +
+                (int)(c & 255) - q[2];
+        /* gain 1.164 per channel; tuned a little below the Newton step */
+        yy[x] = clamp8i(yy[x] + e * 19077 / 57000);
+      }
+    }
+  }
+  free(rgb);
+}
+
+static void venc_sharp_yuv(venc *E, const uint32_t *argb) {
   size_t un = E->uvs * (size_t)E->mbh * 8;
   uint8_t *u0 = (uint8_t *)malloc(2 * un);
   if (!u0) return;
@@ -5987,6 +6015,7 @@ static void venc_sharp_uv(venc *E, const uint32_t *argb) {
   vsuv j = {E, argb, u0, u0 + un, 16};
   int ch = (E->h + 1) >> 1;
   pd_parallel_for((ch + j.band - 1) / j.band, E->threads, sharp_uv_band, &j);
+  pd_parallel_for((ch + j.band - 1) / j.band, E->threads, sharp_y_band, &j);
   free(u0);
 }
 
@@ -6055,7 +6084,7 @@ static int vp8_encode(const uint32_t *argb, uint32_t w, uint32_t h,
       E.sv[(size_t)y * E.uvs + x] =
           clamp8i((28800 * r - 24116 * g - 4684 * b + (128 << 18) + (1 << 17)) >> 18);
     }
-  venc_sharp_uv(&E, argb);
+  venc_sharp_yuv(&E, argb);
   venc_segments(&E, quality);
   memcpy(E.prob, default_coeff_probs, sizeof(E.prob));
   /* rows above a partial band must read the same values on every run */
