@@ -59,6 +59,25 @@ int pd_anim_push(pd_anim *a, const uint8_t *rgba, uint32_t duration) {
   return PD_OK;
 }
 
+int pd_anim_from_image(pd_anim *a, pd_image *img) {
+  memset(a, 0, sizeof(*a));
+  a->frames = (pd_frame *)calloc(1, sizeof(pd_frame));
+  if (!a->frames) {
+    pd_image_free(img);
+    return PD_ERR_NOMEM;
+  }
+  a->count = 1;
+  a->width = img->width;
+  a->height = img->height;
+  a->icc = img->icc;
+  a->icc_len = img->icc_len;
+  img->icc = NULL;
+  img->icc_len = 0;
+  a->frames[0].image = *img;
+  memset(img, 0, sizeof(*img));
+  return PD_OK;
+}
+
 size_t pd_image_stride(const pd_image *img) {
   return (size_t)img->width * img->channels * (img->depth / 8);
 }

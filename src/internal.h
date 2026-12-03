@@ -93,6 +93,8 @@ void pd_image_analyze(const pd_image *img, pd_image_info *info);
 
 /* Appends a copy of an rgba canvas of the anim's size as a new frame. */
 int pd_anim_push(pd_anim *a, const uint8_t *rgba, uint32_t duration);
+/* One-frame anim that takes over img's pixels and icc. */
+int pd_anim_from_image(pd_anim *a, pd_image *img);
 
 /* pool.c: run fn(ctx, i) for i in [0, count) on up to `threads` threads */
 typedef void (*pd_task_fn)(void *ctx, int index);
@@ -130,6 +132,7 @@ int pd_gif_decode_anim(const uint8_t *d, size_t n, pd_anim *out);
 
 int pd_webp_decode(const uint8_t *d, size_t n, pd_image *out);
 int pd_webp_encode(const pd_image *img, const pd_options *o, pd_buf *out);
+int pd_webp_decode_anim(const uint8_t *d, size_t n, pd_anim *out);
 
 int pd_bmp_decode(const uint8_t *d, size_t n, pd_image *out);
 int pd_bmp_encode(const pd_image *img, const pd_options *o, pd_buf *out);

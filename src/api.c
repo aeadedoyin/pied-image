@@ -131,23 +131,11 @@ int pd_decode_anim(const uint8_t *d, size_t n, pd_anim *out) {
   memset(out, 0, sizeof(*out));
   pd_format f = pd_detect(d, n);
   if (f == PD_FMT_GIF) return pd_gif_decode_anim(d, n, out);
+  if (f == PD_FMT_WEBP) return pd_webp_decode_anim(d, n, out);
   if (!codecs[f].dec) return PD_ERR_UNSUPPORTED;
-  out->frames = (pd_frame *)calloc(1, sizeof(pd_frame));
-  if (!out->frames) return PD_ERR_NOMEM;
-  int err = codecs[f].dec(d, n, &out->frames[0].image);
-  if (err) {
-    pd_anim_free(out);
-    return err;
-  }
-  pd_image *img = &out->frames[0].image;
-  out->count = 1;
-  out->width = img->width;
-  out->height = img->height;
-  out->icc = img->icc;
-  out->icc_len = img->icc_len;
-  img->icc = NULL;
-  img->icc_len = 0;
-  return PD_OK;
+  pd_image img;
+  int err = codecs[f].dec(d, n, &img);
+  return err ? err : pd_anim_from_image(out, &img);
 }
 
 static int finish(pd_buf *b, int err, uint8_t **out, size_t *len) {

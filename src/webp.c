@@ -1971,6 +1971,156 @@ int pd_webp_decode(const uint8_t *d, size_t n, pd_image *out) {
   return err;
 }
 
+/* Non-premultiplied src-over, rounded; exact at alpha 0 and 255. */
+static uint32_t blend_px(uint32_t src, uint32_t dst) {
+  uint32_t sa = src >> 24, da = dst >> 24;
+  if (sa == 255 || !da) return sa ? src : 0;
+  if (!sa) return dst;
+  uint32_t dfa = da * (255 - sa), a255 = sa * 255 + dfa;
+  uint32_t out = ((a255 + 127) / 255) << 24;
+  for (int sh = 0; sh < 24; sh += 8) {
+    uint32_t c = ((src >> sh & 255) * sa * 255 + (dst >> sh & 255) * dfa +
+                  a255 / 2) / a255;
+    out |= c << sh;
+  }
+  return out;
+}
+
+static void argb_to_rgba(const uint32_t *argb, size_t np, uint8_t *o) {
+  for (size_t i = 0; i < np; i++) {
+    uint32_t c = argb[i];
+    o[0] = (uint8_t)(c >> 16);
+    o[1] = (uint8_t)(c >> 8);
+    o[2] = (uint8_t)c;
+    o[3] = (uint8_t)(c >> 24);
+    o += 4;
+  }
+}
+
+/* Canvas starts transparent, as in libwebp's WebPAnimDecoder. */
+static int webp_frames(const uint8_t *p, const uint8_t *end, uint32_t cw,
+                       uint32_t ch, pd_anim *a) {
+  uint32_t *canvas = (uint32_t *)calloc((size_t)cw * ch, 4);
+  uint8_t *rgba = (uint8_t *)malloc((size_t)cw * ch * 4);
+  if (!canvas || !rgba) {
+    free(canvas);
+    free(rgba);
+    return PD_ERR_NOMEM;
+  }
+  a->width = cw;
+  a->height = ch;
+  a->loop = 0;
+  uint32_t px = 0, py = 0, pw = 0, ph = 0;
+  int pdispose = 0, err = PD_OK;
+  while (end - p >= 8) {
+    uint32_t csz = pd_rd_le32(p + 4);
+    const uint8_t *data = p + 8;
+    if (csz > (size_t)(end - data)) break;
+    if (!memcmp(p, "ANIM", 4) && csz >= 6) {
+      a->loop = pd_rd_le16(data + 4);
+    } else if (!memcmp(p, "ANMF", 4)) {
+      if (csz < 16) break;
+      uint32_t fx = 2 * (data[0] | (uint32_t)data[1] << 8 |
+                         (uint32_t)data[2] << 16);
+      uint32_t fy = 2 * (data[3] | (uint32_t)data[4] << 8 |
+                         (uint32_t)data[5] << 16);
+      uint32_t fw = 1 + (data[6] | (uint32_t)data[7] << 8 |
+                         (uint32_t)data[8] << 16);
+      uint32_t fh = 1 + (data[9] | (uint32_t)data[10] << 8 |
+                         (uint32_t)data[11] << 16);
+      uint32_t dur = data[12] | (uint32_t)data[13] << 8 |
+                     (uint32_t)data[14] << 16;
+      int noblend = (data[15] >> 1) & 1, dispose = data[15] & 1;
+      if ((uint64_t)fx + fw > cw || (uint64_t)fy + fh > ch) break;
+      frame_refs f;
+      memset(&f, 0, sizeof(f));
+      if (scan_frame(data + 16, data + csz, &f)) break;
+      if (f.lossless) f.alph = NULL;
+      uint32_t w, h, *argb;
+      int e = decode_frame(f.img, f.ilen, f.lossless, f.alph, f.alen, &w, &h,
+                           &argb);
+      if (e == PD_ERR_NOMEM) {
+        err = e;
+        break;
+      }
+      if (e) break;
+      if (w != fw || h != fh) {
+        free(argb);
+        break;
+      }
+      if (pdispose)
+        for (uint32_t y = 0; y < ph; y++)
+          memset(canvas + (size_t)(py + y) * cw + px, 0, (size_t)pw * 4);
+      for (uint32_t y = 0; y < h; y++) {
+        uint32_t *dst = canvas + (size_t)(fy + y) * cw + fx;
+        const uint32_t *src = argb + (size_t)y * w;
+        if (noblend)
+          memcpy(dst, src, (size_t)w * 4);
+        else
+          for (uint32_t x = 0; x < w; x++) dst[x] = blend_px(src[x], dst[x]);
+      }
+      free(argb);
+      argb_to_rgba(canvas, (size_t)cw * ch, rgba);
+      if ((err = pd_anim_push(a, rgba, dur))) break;
+      px = fx;
+      py = fy;
+      pw = fw;
+      ph = fh;
+      pdispose = dispose;
+    }
+    size_t adv = 8 + (size_t)csz + (csz & 1);
+    if (adv > (size_t)(end - p)) break;
+    p += adv;
+  }
+  free(canvas);
+  free(rgba);
+  if (!err && !a->count) err = PD_ERR_CORRUPT;
+  return err;
+}
+
+int pd_webp_decode_anim(const uint8_t *d, size_t n, pd_anim *out) {
+  memset(out, 0, sizeof(*out));
+  if (n < 30 || memcmp(d, "RIFF", 4) || memcmp(d + 8, "WEBP", 4) ||
+      memcmp(d + 12, "VP8X", 4) || !((d[20] >> 1) & 1)) {
+    pd_image img;
+    int err = pd_webp_decode(d, n, &img);
+    return err ? err : pd_anim_from_image(out, &img);
+  }
+  uint32_t rsz = pd_rd_le32(d + 4);
+  const uint8_t *end = d + ((size_t)rsz + 8 < n ? (size_t)rsz + 8 : n);
+  const uint8_t *x = d + 20;
+  uint32_t xsz = pd_rd_le32(d + 16);
+  if (xsz < 10 || rsz < 12 || xsz > (size_t)(end - x)) return PD_ERR_CORRUPT;
+  uint32_t cw = (x[4] | (uint32_t)x[5] << 8 | (uint32_t)x[6] << 16) + 1;
+  uint32_t ch = (x[7] | (uint32_t)x[8] << 8 | (uint32_t)x[9] << 16) + 1;
+  if ((uint64_t)cw * ch > PD_MAX_PIXELS || cw > PD_MAX_DIM || ch > PD_MAX_DIM)
+    return PD_ERR_LIMIT;
+  const uint8_t *p = x + xsz + (xsz & 1);
+  const uint8_t *icc = NULL;
+  size_t icclen = 0;
+  for (const uint8_t *q = p; end - q >= 8;) {
+    uint32_t csz = pd_rd_le32(q + 4);
+    if (csz > (size_t)(end - q - 8)) break;
+    if (!memcmp(q, "ICCP", 4)) {
+      icc = q + 8;
+      icclen = csz;
+      break;
+    }
+    q += 8 + (size_t)csz + (csz & 1);
+  }
+  int err = webp_frames(p, end, cw, ch, out);
+  if (!err && icc && icclen) {
+    out->icc = (uint8_t *)malloc(icclen);
+    if (!out->icc) err = PD_ERR_NOMEM;
+    else {
+      memcpy(out->icc, icc, icclen);
+      out->icc_len = icclen;
+    }
+  }
+  if (err) pd_anim_free(out);
+  return err;
+}
+
 /* ---- VP8L encoder: entropy coding infrastructure ---- */
 
 #define LOGN 4096

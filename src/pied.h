@@ -103,7 +103,7 @@ typedef struct pd_anim {
   size_t icc_len;
 } pd_anim;
 
-/** Decodes every frame; GIF frames are 8-bit RGBA. */
+/** Decodes every frame; GIF and WEBP frames are 8-bit RGBA. */
 int pd_decode_anim(const uint8_t *data, size_t len, pd_anim *out);
 
 void pd_anim_free(pd_anim *anim);

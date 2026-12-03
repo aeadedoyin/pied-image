@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 
 #define OUT "test/out/anim/"
@@ -86,16 +87,25 @@ static int rgba_diff(const uint8_t *a, const uint8_t *b, size_t npix) {
   return m;
 }
 
-static int count_frames(const char *path) {
-  char cmd[1024];
-  snprintf(cmd, sizeof(cmd), "magick identify '%s' 2>/dev/null | wc -l", path);
-  FILE *p = popen(cmd, "r");
-  int k = 0;
-  if (p) {
-    if (fscanf(p, "%d", &k) != 1) k = 0;
-    pclose(p);
+/* PSNR over rgb of pixels either side shows; alpha must match exactly. */
+static double rgba_psnr(const uint8_t *a, const uint8_t *b, size_t npix) {
+  double se = 0;
+  size_t cnt = 0;
+  for (size_t i = 0; i < npix; i++) {
+    const uint8_t *p = a + i * 4, *q = b + i * 4;
+    if (p[3] != q[3]) return 0;
+    if (!p[3]) continue;
+    for (int c = 0; c < 3; c++) se += (p[c] - q[c]) * (p[c] - q[c]);
+    cnt += 3;
   }
-  return k;
+  if (!cnt || se == 0) return 99;
+  return 10 * log10(255.0 * 255.0 * cnt / se);
+}
+
+static int file_exists(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (f) fclose(f);
+  return f != NULL;
 }
 
 static void delays_cs(const char *path, int *cs, int max) {
@@ -109,8 +119,8 @@ static void delays_cs(const char *path, int *cs, int max) {
   pclose(p);
 }
 
-/* Decodes with pied and compares each composited frame with magick's. */
-static void cmp_coalesce(const char *file, int tol, int check_delay) {
+/* WebP uses ffmpeg: magick paints the canvas opaque, browsers do not. */
+static void cmp_coalesce(const char *file, double min_psnr, int ff) {
   size_t n;
   uint8_t *d = read_file(file, &n);
   if (!d) {
@@ -124,12 +134,23 @@ static void cmp_coalesce(const char *file, int tol, int check_delay) {
     check(0, "%s: decode err=%d", file, err);
     return;
   }
-  int want = count_frames(file);
-  check((int)a.count == want, "%s: %u frames (magick %d)", file, a.count,
-        want);
-  sh("rm -f " OUT "co-*.pam; magick '%s' -alpha set -coalesce PAM:" OUT "co-%%d.pam",
-     file);
+  sh("rm -f " OUT "co-*.pam");
+  if (ff)
+    sh("ffmpeg -v error -i '%s' -fps_mode passthrough -pix_fmt rgba "
+       "-start_number 0 " OUT "co-%%d.pam",
+       file);
+  else
+    sh("magick '%s' -alpha set -coalesce PAM:" OUT "co-%%d.pam", file);
+  int want = 0;
+  for (;; want++) {
+    char path[512];
+    snprintf(path, sizeof(path), OUT "co-%d.pam", want);
+    if (!file_exists(path)) break;
+  }
+  check((int)a.count == want, "%s: %u frames (%s %d)", file, a.count,
+        ff ? "ffmpeg" : "magick", want);
   int worst = 0, bad = 0;
+  double low = 99;
   int cs[256];
   delays_cs(file, cs, 256);
   for (uint32_t i = 0; i < a.count && i < (uint32_t)want; i++) {
@@ -145,16 +166,19 @@ static void cmp_coalesce(const char *file, int tol, int check_delay) {
       pd_image_free(&ref);
       break;
     }
-    int m = rgba_diff(a.frames[i].image.pixels, ref.pixels,
-                      (size_t)a.width * a.height);
+    size_t np = (size_t)a.width * a.height;
+    int m = rgba_diff(a.frames[i].image.pixels, ref.pixels, np);
+    double ps = rgba_psnr(a.frames[i].image.pixels, ref.pixels, np);
     if (m > worst) worst = m;
-    if (check_delay && i < 256 && cs[i] >= 0 &&
+    if (ps < low) low = ps;
+    if (!ff && i < 256 && cs[i] >= 0 &&
         a.frames[i].duration != (uint32_t)cs[i] * 10)
       bad = 1;
     pd_image_free(&ref);
   }
-  check(!bad && worst <= tol, "%s: %ux%u frames match coalesce (maxdiff %d)",
-        file, a.width, a.height, worst);
+  check(!bad && (min_psnr ? low >= min_psnr : !worst),
+        "%s: %ux%u frames match (maxdiff %d, psnr %.1f)", file, a.width,
+        a.height, worst, low);
   pd_anim_free(&a);
 }
 
@@ -212,6 +236,74 @@ static void make_inputs(void) {
      OUT "a_il.gif");
 }
 
+static void make_webp_inputs(void) {
+  sh("gif2webp -quiet -lossy -q 70 " OUT "a_opt.gif -o " OUT
+     "w_opt_lossy.webp");
+  sh("gif2webp -quiet " OUT "a_opt.gif -o " OUT "w_opt_ll.webp");
+  sh("gif2webp -quiet -mixed " OUT "a_bg.gif -o " OUT "w_bg_mixed.webp");
+  sh("gif2webp -quiet -loop_compatibility " OUT "a_prev.gif -o "
+     OUT "w_prev.webp");
+  sh("magick rose: -alpha set -channel A -fx 'i/w' +channel PNG32:"
+     OUT "f0.png && magick rose: -flop -alpha set -channel A -fx 'j/h' "
+     "+channel PNG32:" OUT "f1.png && magick rose: -negate PNG32:" OUT
+     "f2.png");
+  sh("img2webp -loop 2 -d 40 -lossless " OUT "f0.png -lossy -q 60 "
+     OUT "f1.png -d 90 " OUT "f2.png -o " OUT
+     "w_img2webp.webp >/dev/null 2>&1");
+  sh("img2webp -min_size -d 25 " OUT "f0.png " OUT "f1.png " OUT
+     "f0.png -o " OUT "w_minsize.webp");
+}
+
+static void webp_decode_tests(void) {
+  /* ffmpeg's lossy yuv to rgb differs from libwebp's: compare by PSNR */
+  static const struct {
+    const char *file;
+    double psnr;
+  } files[] = {{OUT "w_opt_lossy.webp", 30}, {OUT "w_opt_ll.webp", 0},
+               {OUT "w_bg_mixed.webp", 30},  {OUT "w_prev.webp", 0},
+               {OUT "w_img2webp.webp", 30},  {OUT "w_minsize.webp", 0}};
+  for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+    cmp_coalesce(files[i].file, files[i].psnr, 1);
+  for (int k = 1; k <= 3; k++) {
+    char cmd[512], dw[256], fr[256];
+    snprintf(fr, sizeof(fr), OUT "fr%d.webp", k);
+    snprintf(dw, sizeof(dw), OUT "fr%d.dw.pam", k);
+    snprintf(cmd, sizeof(cmd),
+             "webpmux -get frame %d " OUT
+             "w_img2webp.webp -o %s >/dev/null 2>&1 && "
+             "dwebp -quiet %s -pam -o %s",
+             k, fr, fr, dw);
+    pd_image ref;
+    size_t fn;
+    uint8_t *fd = NULL;
+    pd_anim fa;
+    if (sh("%s", cmd) || load_rgba(dw, &ref)) {
+      check(0, "webp frame %d: dwebp reference missing", k);
+      continue;
+    }
+    fd = read_file(OUT "w_img2webp.webp", &fn);
+    if (fd && !pd_decode_anim(fd, fn, &fa)) {
+      int m = rgba_diff(fa.frames[k - 1].image.pixels, ref.pixels,
+                        (size_t)ref.width * ref.height);
+      check(m == 0, "webp frame %d matches dwebp exactly (maxdiff %d)", k, m);
+      pd_anim_free(&fa);
+    }
+    free(fd);
+    pd_image_free(&ref);
+  }
+  size_t n;
+  uint8_t *d = read_file(OUT "w_img2webp.webp", &n);
+  pd_anim a;
+  if (d && !pd_decode_anim(d, n, &a)) {
+    check(a.loop == 2 && a.count == 3 && a.frames[0].duration == 40 &&
+              a.frames[2].duration == 90,
+          "webp loop and durations (loop %u, %u ms, %u ms)", a.loop,
+          a.frames[0].duration, a.count > 2 ? a.frames[2].duration : 0);
+    pd_anim_free(&a);
+  }
+  free(d);
+}
+
 static void gif_decode_tests(void) {
   static const char *files[] = {
       OUT "a_prev.gif", OUT "a_bg.gif", OUT "a_opt.gif", OUT "a_il.gif",
@@ -219,7 +311,7 @@ static void gif_decode_tests(void) {
       "test/out/formats/m_anim_lct.gif",
       "test/out/formats/m_photo.gif"};
   for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
-    cmp_coalesce(files[i], 0, 1);
+    cmp_coalesce(files[i], 0, 0);
   size_t n;
   uint8_t *d = read_file(OUT "a_prev.gif", &n);
   pd_anim a;
@@ -278,6 +370,17 @@ static void dump(const char *file) {
 }
 
 int main(int argc, char **argv) {
+  if (argc >= 4 && !strcmp(argv[1], "cmp")) {
+    pd_image x, y;
+    if (load_rgba(argv[2], &x) || load_rgba(argv[3], &y)) return 2;
+    int m = x.width == y.width && x.height == y.height
+                ? rgba_diff(x.pixels, y.pixels, (size_t)x.width * x.height)
+                : -1;
+    printf("maxdiff %d\n", m);
+    pd_image_free(&x);
+    pd_image_free(&y);
+    return 0;
+  }
   if (argc >= 3 && !strcmp(argv[1], "dump")) {
     dump(argv[2]);
     return 0;
@@ -287,6 +390,12 @@ int main(int argc, char **argv) {
     gif_decode_tests();
     fuzz(OUT "a_opt.gif", 3000);
     fuzz(OUT "a_prev.gif", 3000);
+  }
+  if (argc < 2 || !strcmp(argv[1], "webp")) {
+    make_webp_inputs();
+    webp_decode_tests();
+    fuzz(OUT "w_img2webp.webp", 2000);
+    fuzz(OUT "w_opt_lossy.webp", 2000);
   }
   printf("%d passed, %d failed\n", g_pass, g_fail);
   return g_fail != 0;
