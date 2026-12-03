@@ -8,6 +8,7 @@
 
 #define PD_MAX_PIXELS (1ull << 30)
 #define PD_MAX_DIM (1u << 24)
+#define PD_MAX_ANIM_PIXELS (1ull << 28)
 
 #if defined(__GNUC__) || defined(__clang__)
 #define PD_LIKELY(x) __builtin_expect(!!(x), 1)
@@ -90,6 +91,9 @@ typedef struct pd_image_info {
 
 void pd_image_analyze(const pd_image *img, pd_image_info *info);
 
+/* Appends a copy of an rgba canvas of the anim's size as a new frame. */
+int pd_anim_push(pd_anim *a, const uint8_t *rgba, uint32_t duration);
+
 /* pool.c: run fn(ctx, i) for i in [0, count) on up to `threads` threads */
 typedef void (*pd_task_fn)(void *ctx, int index);
 void pd_parallel_for(int count, int threads, pd_task_fn fn, void *ctx);
@@ -122,6 +126,7 @@ int pd_gif_decode(const uint8_t *d, size_t n, pd_image *out);
 int pd_gif_encode(const pd_image *img, const pd_options *o, pd_buf *out);
 int pd_gif_optimize(const uint8_t *d, size_t n, const pd_options *o,
                     pd_buf *out);
+int pd_gif_decode_anim(const uint8_t *d, size_t n, pd_anim *out);
 
 int pd_webp_decode(const uint8_t *d, size_t n, pd_image *out);
 int pd_webp_encode(const pd_image *img, const pd_options *o, pd_buf *out);

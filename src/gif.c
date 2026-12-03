@@ -274,8 +274,121 @@ static void interlace_rows(uint32_t h, uint32_t *rows) {
 }
 
 
-int pd_gif_decode(const uint8_t *d, size_t n, pd_image *out) {
-  memset(out, 0, sizeof(*out));
+typedef struct {
+  uint8_t *canvas, *saved, *idx;
+  uint32_t *rows;
+  lzw_table *tab;
+  size_t idx_cap, rows_cap;
+} gif_dec;
+
+static void gif_dec_free(gif_dec *g) {
+  free(g->canvas);
+  free(g->saved);
+  free(g->idx);
+  free(g->rows);
+  free(g->tab);
+}
+
+/* Paints one image block onto g->canvas. *pos points at the descriptor.
+ * Returns 1 when the pixel data was cut short but painted anyway. */
+static int gif_render(gif_dec *g, const uint8_t *d, size_t n, size_t *pos,
+                      uint32_t sw, uint32_t sh, const uint8_t *gct,
+                      uint32_t gsize, int transp, uint32_t *rect) {
+  size_t p = *pos;
+  if (p + 9 > n) return PD_ERR_CORRUPT;
+  uint32_t fx = pd_rd_le16(d + p), fy = pd_rd_le16(d + p + 2);
+  uint32_t fw = pd_rd_le16(d + p + 4), fh = pd_rd_le16(d + p + 6);
+  uint32_t iflags = d[p + 8];
+  p += 9;
+  const uint8_t *pal = gct;
+  uint32_t psize = gsize;
+  if (iflags & 0x80) {
+    psize = 2u << (iflags & 7);
+    if (p + psize * 3 > n) return PD_ERR_CORRUPT;
+    pal = d + p;
+    p += psize * 3;
+  }
+  if (p >= n) return PD_ERR_CORRUPT;
+  int mcs = d[p++];
+  if (mcs < 1 || mcs > 11) return PD_ERR_CORRUPT;
+  pd_buf data = {0};
+  int rs = read_subblocks(d, n, &p, &data);
+  *pos = p;
+  if (rs == -2) {
+    pd_buf_free(&data);
+    return PD_ERR_NOMEM;
+  }
+  rect[0] = fx;
+  rect[1] = fy;
+  rect[2] = fw;
+  rect[3] = fh;
+  size_t fpix = (size_t)fw * fh;
+  int err = PD_OK;
+  if (fpix > (uint64_t)(data.n + 1) * 4096 * 8) {
+    err = PD_ERR_CORRUPT;
+    goto done;
+  }
+  if (!fpix) goto done;
+  if (fpix > g->idx_cap) {
+    free(g->idx);
+    g->idx = (uint8_t *)malloc(fpix);
+    g->idx_cap = g->idx ? fpix : 0;
+  }
+  if (fh > g->rows_cap) {
+    free(g->rows);
+    g->rows = (uint32_t *)malloc(sizeof(uint32_t) * fh);
+    g->rows_cap = g->rows ? fh : 0;
+  }
+  if (!g->tab) g->tab = (lzw_table *)malloc(sizeof(lzw_table));
+  if (!g->idx || !g->rows || !g->tab) {
+    err = PD_ERR_NOMEM;
+    goto done;
+  }
+  size_t got = lzw_decode(data.p, data.n, mcs, g->idx, fpix, g->tab);
+  uint32_t *rows = g->rows;
+  if (iflags & 0x40)
+    interlace_rows(fh, rows);
+  else
+    for (uint32_t y = 0; y < fh; y++) rows[y] = y;
+  for (size_t ry = 0; ry * fw < got; ry++) {
+    uint32_t y = fy + rows[ry];
+    if (y >= sh) continue;
+    size_t cnt = got - ry * fw < fw ? got - ry * fw : fw;
+    const uint8_t *src = g->idx + ry * fw;
+    uint8_t *q = g->canvas + (size_t)y * sw * 4;
+    for (uint32_t rx = 0; rx < cnt; rx++) {
+      uint32_t x = fx + rx, v = src[rx];
+      if (x >= sw) break;
+      if ((int)v == transp) continue;
+      uint8_t *c = q + (size_t)x * 4;
+      if (v < psize) {
+        c[0] = pal[v * 3];
+        c[1] = pal[v * 3 + 1];
+        c[2] = pal[v * 3 + 2];
+      } else {
+        c[0] = c[1] = c[2] = 0;
+      }
+      c[3] = 255;
+    }
+  }
+done:
+  pd_buf_free(&data);
+  return err ? err : rs != 0;
+}
+
+static void clear_rect(uint8_t *canvas, uint32_t sw, uint32_t sh,
+                       const uint32_t *r) {
+  if (r[0] >= sw || r[1] >= sh) return;
+  uint32_t w = r[2] < sw - r[0] ? r[2] : sw - r[0];
+  uint32_t h = r[3] < sh - r[1] ? r[3] : sh - r[1];
+  for (uint32_t y = 0; y < h; y++)
+    memset(canvas + ((size_t)(r[1] + y) * sw + r[0]) * 4, 0, (size_t)w * 4);
+}
+
+/* Composites frames onto an rgba canvas. anim NULL stops after frame one,
+ * leaving it in g->canvas. A truncated stream keeps the frames before it. */
+static int gif_decode(const uint8_t *d, size_t n, gif_dec *g, pd_anim *anim,
+                      uint32_t *ow, uint32_t *oh) {
   if (n < 13 || memcmp(d, "GIF8", 4) || (d[4] != '7' && d[4] != '9') ||
       d[5] != 'a')
     return PD_ERR_CORRUPT;
@@ -290,105 +403,88 @@ int pd_gif_decode(const uint8_t *d, size_t n, pd_image *out) {
     memcpy(gct, d + pos, gsize * 3);
     pos += gsize * 3;
   }
-  int transp = -1;
+  int transp = -1, dispose = 0, nframes = 0, err = PD_OK;
+  uint32_t delay = 0, loop = 1;
   for (;;) {
-    if (pos >= n) return PD_ERR_CORRUPT;
+    if (pos >= n) return nframes ? PD_OK : PD_ERR_CORRUPT;
     uint8_t b = d[pos++];
     if (b == 0x21) {
-      if (pos >= n) return PD_ERR_CORRUPT;
+      if (pos >= n) return nframes ? PD_OK : PD_ERR_CORRUPT;
       uint8_t label = d[pos++];
       if (label == 0xf9 && pos + 5 < n && d[pos] >= 4) {
+        dispose = (d[pos + 1] >> 2) & 7;
+        delay = pd_rd_le16(d + pos + 2);
         transp = (d[pos + 1] & 1) ? d[pos + 4] : -1;
+      } else if (label == 0xff && pos + 16 < n && d[pos] == 11 &&
+                 (!memcmp(d + pos + 1, "NETSCAPE2.0", 11) ||
+                  !memcmp(d + pos + 1, "ANIMEXTS1.0", 11)) &&
+                 d[pos + 12] >= 3 && d[pos + 13] == 1) {
+        uint32_t l = pd_rd_le16(d + pos + 14);
+        loop = l ? l + 1 : 0;
       }
-      if (read_subblocks(d, n, &pos, NULL)) return PD_ERR_CORRUPT;
-    } else if (b == 0x2c) {
-      break;
-    } else if (b == 0) {
+      if (read_subblocks(d, n, &pos, NULL))
+        return nframes ? PD_OK : PD_ERR_CORRUPT;
       continue;
-    } else {
-      return PD_ERR_CORRUPT;
     }
-  }
-  if (pos + 9 > n) return PD_ERR_CORRUPT;
-  uint32_t fx = pd_rd_le16(d + pos), fy = pd_rd_le16(d + pos + 2);
-  uint32_t fw = pd_rd_le16(d + pos + 4), fh = pd_rd_le16(d + pos + 6);
-  uint32_t iflags = d[pos + 8];
-  pos += 9;
-  const uint8_t *pal = gct;
-  uint32_t psize = gsize;
-  if (iflags & 0x80) {
-    psize = 2u << (iflags & 7);
-    if (pos + psize * 3 > n) return PD_ERR_CORRUPT;
-    pal = d + pos;
-    pos += psize * 3;
-  }
-  if (!sw || !sh) {
-    sw = fx + fw;
-    sh = fy + fh;
-  }
-  if (!sw || !sh) return PD_ERR_CORRUPT;
-  if (pos >= n) return PD_ERR_CORRUPT;
-  int mcs = d[pos++];
-  if (mcs < 1 || mcs > 11) return PD_ERR_CORRUPT;
-  pd_buf data = {0};
-  if (read_subblocks(d, n, &pos, &data) == -2) {
-    pd_buf_free(&data);
-    return PD_ERR_NOMEM;
-  }
-  size_t fpix = (size_t)fw * fh;
-  /* bounds memory when a small frame claims a huge logical screen */
-  uint64_t cap = (uint64_t)fpix * 16;
-  if ((uint64_t)sw * sh > (cap > (1u << 25) ? cap : (1u << 25))) {
-    pd_buf_free(&data);
-    return PD_ERR_LIMIT;
-  }
-  if ((uint64_t)fpix > (uint64_t)(data.n + 1) * 4096 * 8) {
-    pd_buf_free(&data);
-    return PD_ERR_CORRUPT;
-  }
-  pd_image canvas;
-  int err = pd_image_alloc(&canvas, sw, sh, 4, 8);
-  uint8_t *idx = NULL;
-  uint32_t *rows = NULL;
-  lzw_table *tab = NULL;
-  if (err) goto done;
-  memset(canvas.pixels, 0, (size_t)sw * sh * 4);
-  if (fpix) {
-    idx = (uint8_t *)malloc(fpix);
-    rows = (uint32_t *)malloc(sizeof(uint32_t) * fh);
-    tab = (lzw_table *)malloc(sizeof(lzw_table));
-    if (!idx || !rows || !tab) {
-      err = PD_ERR_NOMEM;
-      pd_image_free(&canvas);
-      goto done;
-    }
-    size_t got = lzw_decode(data.p, data.n, mcs, idx, fpix, tab);
-    if (iflags & 0x40)
-      interlace_rows(fh, rows);
-    else
-      for (uint32_t y = 0; y < fh; y++) rows[y] = y;
-    for (size_t ry = 0; ry * fw < got; ry++) {
-      uint32_t y = fy + rows[ry];
-      if (y >= sh) continue;
-      size_t cnt = got - ry * fw < fw ? got - ry * fw : fw;
-      const uint8_t *src = idx + ry * fw;
-      uint8_t *q = canvas.pixels + (size_t)y * sw * 4;
-      for (uint32_t rx = 0; rx < cnt; rx++) {
-        uint32_t x = fx + rx, v = src[rx];
-        if (x >= sw) break;
-        if ((int)v == transp) continue;
-        uint8_t *c = q + (size_t)x * 4;
-        if (v < psize) {
-          c[0] = pal[v * 3];
-          c[1] = pal[v * 3 + 1];
-          c[2] = pal[v * 3 + 2];
-        } else {
-          c[0] = c[1] = c[2] = 0;
-        }
-        c[3] = 255;
+    if (b == 0) continue;
+    if (b != 0x2c) return nframes ? PD_OK : PD_ERR_CORRUPT;
+    if (!g->canvas) {
+      if (pos + 9 > n) return PD_ERR_CORRUPT;
+      uint32_t fx = pd_rd_le16(d + pos), fy = pd_rd_le16(d + pos + 2);
+      uint32_t fw = pd_rd_le16(d + pos + 4), fh = pd_rd_le16(d + pos + 6);
+      if (!sw || !sh) {
+        sw = fx + fw;
+        sh = fy + fh;
+      }
+      if (!sw || !sh) return PD_ERR_CORRUPT;
+      /* bounds memory when a small frame claims a huge logical screen */
+      uint64_t cap = (uint64_t)fw * fh * 16;
+      if ((uint64_t)sw * sh > (cap > (1u << 25) ? cap : (1u << 25)))
+        return PD_ERR_LIMIT;
+      g->canvas = (uint8_t *)calloc((size_t)sw * sh, 4);
+      if (!g->canvas) return PD_ERR_NOMEM;
+      *ow = sw;
+      *oh = sh;
+      if (anim) {
+        anim->width = sw;
+        anim->height = sh;
       }
     }
+    if (dispose == 3 && anim) {
+      if (!g->saved) g->saved = (uint8_t *)malloc((size_t)sw * sh * 4);
+      if (!g->saved) return PD_ERR_NOMEM;
+      memcpy(g->saved, g->canvas, (size_t)sw * sh * 4);
+    }
+    uint32_t rect[4] = {0, 0, 0, 0};
+    err = gif_render(g, d, n, &pos, sw, sh, gct, gsize, transp, rect);
+    if (err < 0) return nframes && err != PD_ERR_NOMEM ? PD_OK : err;
+    int truncated = err;
+    nframes++;
+    if (!anim) return PD_OK;
+    anim->loop = loop;
+    if ((err = pd_anim_push(anim, g->canvas, delay * 10))) return err;
+    if (truncated) return PD_OK;
+    if (dispose == 2) clear_rect(g->canvas, sw, sh, rect);
+    else if (dispose == 3) memcpy(g->canvas, g->saved, (size_t)sw * sh * 4);
+    transp = -1;
+    dispose = 0;
+    delay = 0;
   }
+}
+
+int pd_gif_decode(const uint8_t *d, size_t n, pd_image *out) {
+  memset(out, 0, sizeof(*out));
+  gif_dec g;
+  memset(&g, 0, sizeof(g));
+  uint32_t sw = 0, sh = 0;
+  int err = gif_decode(d, n, &g, NULL, &sw, &sh);
+  if (err) {
+    gif_dec_free(&g);
+    return err;
+  }
+  pd_image canvas = {sw, sh, 4, 8, g.canvas, NULL, 0};
+  g.canvas = NULL;
+  gif_dec_free(&g);
   int alpha = 0, gray = 1;
   size_t npix = (size_t)sw * sh;
   for (size_t i = 0; i < npix; i++) {
@@ -403,11 +499,17 @@ int pd_gif_decode(const uint8_t *d, size_t n, pd_image *out) {
     err = pd_image_convert(&canvas, ch, 8, out);
     pd_image_free(&canvas);
   }
-done:
-  free(idx);
-  free(rows);
-  free(tab);
-  pd_buf_free(&data);
+  return err;
+}
+
+int pd_gif_decode_anim(const uint8_t *d, size_t n, pd_anim *out) {
+  memset(out, 0, sizeof(*out));
+  gif_dec g;
+  memset(&g, 0, sizeof(g));
+  uint32_t sw = 0, sh = 0;
+  int err = gif_decode(d, n, &g, out, &sw, &sh);
+  gif_dec_free(&g);
+  if (err) pd_anim_free(out);
   return err;
 }
 

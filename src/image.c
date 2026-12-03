@@ -30,6 +30,35 @@ void pd_image_free(pd_image *img) {
   memset(img, 0, sizeof(*img));
 }
 
+void pd_anim_free(pd_anim *a) {
+  if (!a) return;
+  for (uint32_t i = 0; i < a->count; i++) pd_image_free(&a->frames[i].image);
+  free(a->frames);
+  free(a->icc);
+  memset(a, 0, sizeof(*a));
+}
+
+int pd_anim_push(pd_anim *a, const uint8_t *rgba, uint32_t duration) {
+  size_t npix = (size_t)a->width * a->height;
+  if ((uint64_t)npix * (a->count + 1) > PD_MAX_ANIM_PIXELS)
+    return PD_ERR_LIMIT;
+  uint32_t c = a->count;
+  if (!c || (c >= 4 && !(c & (c - 1)))) {
+    size_t cap = c ? (size_t)c * 2 : 4;
+    pd_frame *f = (pd_frame *)realloc(a->frames, cap * sizeof(pd_frame));
+    if (!f) return PD_ERR_NOMEM;
+    a->frames = f;
+  }
+  pd_frame *f = &a->frames[a->count];
+  memset(f, 0, sizeof(*f));
+  int err = pd_image_alloc(&f->image, a->width, a->height, 4, 8);
+  if (err) return err;
+  memcpy(f->image.pixels, rgba, npix * 4);
+  f->duration = duration;
+  a->count++;
+  return PD_OK;
+}
+
 size_t pd_image_stride(const pd_image *img) {
   return (size_t)img->width * img->channels * (img->depth / 8);
 }

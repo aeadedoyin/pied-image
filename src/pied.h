@@ -84,6 +84,29 @@ int pd_optimize(const uint8_t *data, size_t len, const pd_options *opt,
 int pd_convert(const uint8_t *data, size_t len, pd_format fmt,
                const pd_options *opt, uint8_t **out, size_t *out_len);
 
+/** One animation frame: a full canvas-sized image, shown for duration ms. */
+typedef struct pd_frame {
+  pd_image image;
+  uint32_t duration;
+} pd_frame;
+
+/**
+ * Animation as composited frames, each width x height.
+ * loop is the total number of plays, 0 meaning forever.
+ */
+typedef struct pd_anim {
+  uint32_t width, height;
+  uint32_t loop;
+  uint32_t count;
+  pd_frame *frames;
+  uint8_t *icc;
+  size_t icc_len;
+} pd_anim;
+
+/** Decodes every frame; GIF frames are 8-bit RGBA. */
+int pd_decode_anim(const uint8_t *data, size_t len, pd_anim *out);
+
+void pd_anim_free(pd_anim *anim);
 void pd_image_free(pd_image *img);
 void pd_free(void *p);
 int pd_cpu_count(void);
