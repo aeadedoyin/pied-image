@@ -410,8 +410,7 @@ static int pal_cmp_lum(const void *a, const void *b) {
 }
 
 enum {
-  PAL_FREQ, PAL_LUM, PAL_EZENT, PAL_EZENG, PAL_BATT, PAL_MZENG, PAL_EZENG_BG,
-  PAL_N
+  PAL_FREQ, PAL_LUM, PAL_EZENT, PAL_EZENG, PAL_BATT, PAL_EZENG_BG, PAL_N
 };
 
 typedef struct {
@@ -488,42 +487,6 @@ static int pal_stats(const pd_image *img, const pd_image_info *info,
   }
   free(row);
   return PD_OK;
-}
-
-/* Pinho and Neves' modified Zeng: grow a chain from the strongest pair */
-static void order_mzeng(const palstats *st, int *out) {
-  const int n = st->n;
-  const uint32_t *co = st->co;
-  int seq[512], lo = 256, hi = 256;
-  uint8_t used[256] = {0};
-  uint32_t bv = 0;
-  int ba = 0, bb = 1;
-  for (int i = 0; i < n; i++)
-    for (int j = i + 1; j < n; j++)
-      if (co[i * n + j] > bv) {
-        bv = co[i * n + j];
-        ba = i;
-        bb = j;
-      }
-  seq[hi++] = ba;
-  seq[hi++] = bb;
-  used[ba] = used[bb] = 1;
-  uint64_t delta[256];
-  for (int k = 0; k < n; k++)
-    delta[k] = (uint64_t)co[k * n + ba] + co[k * n + bb];
-  while (hi - lo < n) {
-    int bk = -1;
-    for (int k = 0; k < n; k++)
-      if (!used[k] && (bk < 0 || delta[k] > delta[bk])) bk = k;
-    int64_t side = 0, len = hi - lo;
-    for (int t = 0; t < len; t++)
-      side += (len - 1 - 2 * t) * (int64_t)co[bk * n + seq[lo + t]];
-    if (side > 0) seq[--lo] = bk;
-    else seq[hi++] = bk;
-    used[bk] = 1;
-    for (int k = 0; k < n; k++) delta[k] += co[k * n + bk];
-  }
-  memcpy(out, seq + lo, sizeof(int) * (size_t)n);
 }
 
 /* greedy maximum-weight path: join chain ends by descending edge weight */
@@ -776,8 +739,6 @@ static void make_palette(palstats *st, int order, png_repr *r) {
     int big = (uint64_t)st->e[st->top].freq * 20 >= np * 3;
     if (order == PAL_BATT) {
       order_tsp(st, seq);
-    } else if (order == PAL_MZENG) {
-      order_mzeng(st, seq);
     } else {
       if (!st->have_ez) {
         order_ezeng(st, st->ez);
@@ -788,7 +749,7 @@ static void make_palette(palstats *st, int order, png_repr *r) {
     }
     if (order == PAL_EZENG_BG)
       put_first(seq, n, st->bg);
-    else if (order == PAL_BATT || (order != PAL_MZENG && big))
+    else if (order == PAL_BATT || big)
       put_first(seq, n, st->top);
     if (order == PAL_EZENT && n > 16) refine_ent(st, seq, st->ent_dist);
     for (int i = 0; i < n; i++) e[i] = st->e[seq[i]];
@@ -1176,7 +1137,7 @@ static int write_png(const pd_image *img, const png_repr *r, const pd_buf *z,
 
 static int add_repr(repr_slot *slots, int *n, const pd_image *img,
                     const png_repr *r) {
-  if (*n >= 10) return PD_OK;
+  if (*n >= 8) return PD_OK;
   repr_slot *s = &slots[*n];
   s->repr = *r;
   int err = make_rows(img, &s->repr, &s->rows, &s->rb);
@@ -1244,7 +1205,7 @@ static int png_encode_ex(const pd_image *img, const pd_options *o,
   int depth8 = img->depth == 8 || info.depth8_exact;
   int alpha = info.has_alpha;
 
-  repr_slot slots[10];
+  repr_slot slots[8];
   int nslots = 0, err = PD_OK;
   png_repr r;
   memset(&r, 0, sizeof(r));
