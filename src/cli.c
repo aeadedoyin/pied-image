@@ -77,7 +77,7 @@ static void usage(void) {
           "  --subsample N      jpeg/avif chroma: 444, 422, 420\n"
           "  --strip            drop metadata\n\n"
           "formats: png jpeg webp avif gif bmp tga pnm qoi tiff ico icns pied\n"
-          "decode only: heic heif\n",
+          "decode only: heic heif jxl\n",
           PD_VERSION);
 }
 

@@ -31,7 +31,7 @@ const FORMATS = [
   'png', 'jpeg', 'webp', 'avif', 'gif', 'bmp', 'tga', 'pnm', 'qoi', 'tiff',
   'ico', 'icns', 'pied',
 ];
-const DECODE_ONLY = ['heic', 'heif'];
+const DECODE_ONLY = ['heic', 'heif', 'jxl'];
 
 const bytes = (b) => {
   if (b instanceof Uint8Array) return b;

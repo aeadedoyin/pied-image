@@ -33,6 +33,7 @@ static const codec codecs[PD_FMT_COUNT] = {
     [PD_FMT_HEIF] = {"heic", "heif", pd_heif_decode, NULL, NULL},
     [PD_FMT_AVIF] = {"avif", NULL, pd_heif_decode, pd_avif_encode, NULL},
     [PD_FMT_ICNS] = {"icns", NULL, pd_icns_decode, pd_icns_encode, NULL},
+    [PD_FMT_JXL] = {"jxl", NULL, pd_jxl_decode, NULL, NULL},
 };
 
 void pd_options_default(pd_options *o) {
@@ -99,6 +100,9 @@ pd_format pd_detect(const uint8_t *d, size_t n) {
   if (!memcmp(d, "qoif", 4)) return PD_FMT_QOI;
   if (!memcmp(d, "PIED", 4)) return PD_FMT_PIED;
   if (!memcmp(d, "icns", 4)) return PD_FMT_ICNS;
+  if (d[0] == 0xFF && d[1] == 0x0A) return PD_FMT_JXL;
+  if (n >= 12 && !memcmp(d, "\0\0\0\x0CJXL \r\n\x87\n", 12))
+    return PD_FMT_JXL;
   if (n >= 12 && !memcmp(d + 4, "ftyp", 4)) {
     const uint8_t *b = d + 8;
     if (!memcmp(b, "avif", 4) || !memcmp(b, "avis", 4)) return PD_FMT_AVIF;

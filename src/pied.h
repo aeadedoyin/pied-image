@@ -26,6 +26,7 @@ typedef enum {
   PD_FMT_HEIF,
   PD_FMT_AVIF,
   PD_FMT_ICNS,
+  PD_FMT_JXL,
   PD_FMT_COUNT
 } pd_format;
 

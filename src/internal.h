@@ -161,6 +161,8 @@ int pd_avif_encode(const pd_image *img, const pd_options *o, pd_buf *out);
 int pd_icns_decode(const uint8_t *d, size_t n, pd_image *out);
 int pd_icns_encode(const pd_image *img, const pd_options *o, pd_buf *out);
 
+int pd_jxl_decode(const uint8_t *d, size_t n, pd_image *out);
+
 int pd_pied_decode(const uint8_t *d, size_t n, pd_image *out);
 int pd_pied_encode(const pd_image *img, const pd_options *o, pd_buf *out);
 
