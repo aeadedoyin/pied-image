@@ -81,9 +81,11 @@ static void synth(pd_image *img, uint32_t w, uint32_t h, int ch, int depth,
         double v;
         if (c == 3 || (ch == 2 && c == 1)) {
           v = (x * 7 + y * 3) % 97 < 80 ? 1.0 : (x % 13) / 13.0;
-        } else if (kind == 1) {
+        } else if (kind == 1 || kind == 4) {
           int k = ((x / 9) + (y / 7) * 3 + c) % 5;
           v = k * 0.22 + 0.05;
+          if (kind == 4 && x >= w / 2)
+            v += ((x + 2 * y) % 5) * 0.004;
         } else if (kind == 3) {
           double e = (rnd() % 3) / 4095.0;
           v = (rnd() & 1) ? 1.0 - e : e;
@@ -655,7 +657,8 @@ static void run_case(const tcase_t *c, size_t *bytes, double *psnr) {
     else if (c->lossless && c->bits && c->bits == c->want_bd)
       check(same16(&img, &dec), "%s: lossless 16-bit round trip", c->name);
     else
-      check(p > (c->kind == 2 ? 18 : 30), "%s: psnr %.2f", c->name, p);
+      check(p > (c->kind == 2 || (c->sub && c->kind) ? 18 : 30),
+            "%s: psnr %.2f", c->name, p);
   }
   tfile_t f;
   if (t_parse(&f, out.p, out.n)) {
@@ -771,6 +774,23 @@ static void test_lr(void) {
     run_case(&cases[i], NULL, NULL);
 }
 
+/* exact palettes (kind 1) and k-means palettes (kind 4, 5 shades a color) */
+static void test_palette(void) {
+  const tcase_t cases[] = {
+      {"pal_444", 240, 160, 16384, 3, 8, 1, 60, 0, 0, 6, 0, 8},
+      {"pal_fit_444", 240, 160, 16384, 3, 8, 4, 50, 0, 0, 6, 0, 8},
+      {"pal_fit_420", 241, 163, 16384, 3, 8, 4, 40, 0, 420, 4, 0, 8},
+      {"pal_fit_422", 200, 120, 16384, 4, 8, 4, 70, 0, 422, 9, 0, 8},
+      {"pal_gray", 200, 120, 16384, 1, 8, 4, 50, 0, 0, 7, 0, 8},
+      {"pal_lossless", 160, 96, 16384, 3, 8, 4, 0, 1, 0, 6, 0, 8},
+      {"pal_10bit", 200, 130, 16384, 3, 16, 4, 60, 0, 420, 6, 10, 10},
+      {"pal_12bit", 150, 100, 16384, 3, 16, 4, 60, 0, 0, 6, 12, 12},
+      {"pal_grid", 200, 140, 64, 3, 8, 4, 50, 0, 0, 6, 0, 8},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    run_case(&cases[i], NULL, NULL);
+}
+
 /* oracle checks on existing files: avif_t check a.avif ... */
 static void check_files(int n, char **paths) {
   for (int i = 0; i < n; i++) {
@@ -822,6 +842,8 @@ int main(int argc, char **argv) {
     test_grid();
   if (!only || !strcmp(only, "depth"))
     test_depth();
+  if (!only || !strcmp(only, "palette"))
+    test_palette();
   if (!only || !strcmp(only, "lr"))
     test_lr();
   printf("%d passed, %d failed\n", g_pass, g_fail);

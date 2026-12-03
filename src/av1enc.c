@@ -295,7 +295,8 @@ static void fill_costs(cost_t *k, const cdf_t *c) {
 typedef struct {
   uint8_t bs, skip, ymode, uvmode, txsz, use_fi, fi_mode, pal_n;
   int8_t ay, auv, cfl_u, cfl_v;
-  uint16_t pal[8];
+  uint8_t pal_uv;
+  uint16_t pal[8], palu[8], palv[8];
 } blk_t;
 
 /* quantized levels of one plane of a block, transform blocks in order */
@@ -320,13 +321,13 @@ typedef struct {
   uint16_t *pix[3];
   uint8_t ctx[3][4][16];
   uint8_t bdec[3][34][34];
-  uint8_t mi[9][16 * 16];
+  uint8_t mi[10][16 * 16];
 } snap_t;
 
 typedef struct {
   int K, modes, deltas, txdepth, types, uvmodes, fi, minbs, cfl_refine;
   int cdef, lf, rect;
-  int lr, lr_sets, lr_sizes;
+  int lr, lr_sets, lr_sizes, palfit;
 } speed_t;
 
 typedef struct aenc aenc_t;
@@ -736,70 +737,202 @@ static void w_coeffs(tenc_t *te, int plane, int sx, int sy, int txsz,
   txb_ctx_set(t, plane, x4, y4, txsz, lv, eob);
 }
 
-static void pal_dims(const tile_t *t, int *bw, int *bh, int *ow, int *oh) {
+/* palette block size in plane pl (0 luma, 1 chroma), as the decoder has it */
+static void pal_dims(const tile_t *t, int pl, int *bw, int *bh, int *ow,
+                     int *oh) {
   const dec_t *d = t->d;
   *bw = BW(t->mi_size);
   *bh = BH(t->mi_size);
   *oh = imin(*bh, (d->f.mi_rows - t->mi_row) * 4);
   *ow = imin(*bw, (d->f.mi_cols - t->mi_col) * 4);
+  if (pl) {
+    *bw >>= d->ssx;
+    *bh >>= d->ssy;
+    *ow >>= d->ssx;
+    *oh >>= d->ssy;
+    if (*bw < 4)
+      *bw += 2, *ow += 2;
+    if (*bh < 4)
+      *bh += 2, *oh += 2;
+  }
 }
 
-/* the decoder's index map, rebuilt from the source since colors are exact */
-static void pal_map(const aenc_t *E, tile_t *t, const uint16_t *pal, int n) {
-  int bw, bh, ow, oh;
-  pal_dims(t, &bw, &bh, &ow, &oh);
-  size_t st = (size_t)E->d.stride[0];
-  const uint16_t *s = E->src[0] + (size_t)t->mi_row * 4 * st + t->mi_col * 4;
-  uint8_t *m = t->cmap[0];
+/* the source samples of the block in plane p */
+static const uint16_t *pal_src(const aenc_t *E, const tile_t *t, int p) {
+  int ssx = p ? E->d.ssx : 0, ssy = p ? E->d.ssy : 0;
+  size_t st = (size_t)E->d.stride[p];
+  return E->src[p] + (size_t)((t->mi_row * 4) >> ssy) * st +
+         (size_t)((t->mi_col * 4) >> ssx);
+}
+
+/* the block's distinct colors (luma value, or U << 16 | V) with counts;
+ * 0 when there are more than max */
+static int pal_hist(const aenc_t *E, const tile_t *t, int pl, uint32_t *col,
+                    int *cnt, int max) {
+  int bw, bh, ow, oh, n = 0;
+  pal_dims(t, pl, &bw, &bh, &ow, &oh);
+  ow = imin(ow, E->vw[pl] - ((t->mi_col * 4) >> (pl ? E->d.ssx : 0)));
+  oh = imin(oh, E->vh[pl] - ((t->mi_row * 4) >> (pl ? E->d.ssy : 0)));
+  size_t st = (size_t)E->d.stride[pl];
+  const uint16_t *s = pal_src(E, t, pl), *s2 = pl ? pal_src(E, t, 2) : NULL;
   for (int i = 0; i < oh; i++)
     for (int j = 0; j < ow; j++) {
-      int v = s[(size_t)i * st + (size_t)j], k = 0;
-      while (k < n - 1 && pal[k] != v)
+      size_t o = (size_t)i * st + (size_t)j;
+      uint32_t v = pl ? (uint32_t)s[o] << 16 | s2[o] : s[o];
+      int k = 0;
+      while (k < n && col[k] != v)
         k++;
-      m[i * 64 + j] = (uint8_t)k;
+      if (k == n) {
+        if (n == max)
+          return 0;
+        col[n] = v;
+        cnt[n++] = 0;
+      }
+      cnt[k]++;
+    }
+  return n;
+}
+
+static int pal_dist(uint32_t a, uint32_t b) {
+  int du = (int)(a >> 16) - (int)(b >> 16);
+  int dv = (int)(a & 0xffff) - (int)(b & 0xffff);
+  return du * du + dv * dv;
+}
+
+static int pal_nearest(const uint32_t *c, int k, uint32_t v) {
+  int bi = 0, bd = pal_dist(c[0], v);
+  for (int i = 1; i < k; i++) {
+    int d = pal_dist(c[i], v);
+    if (d < bd) {
+      bd = d;
+      bi = i;
+    }
+  }
+  return bi;
+}
+
+static void sort_u32(uint32_t *a, int n) {
+  for (int i = 1; i < n; i++)
+    for (int j = i; j > 0 && a[j - 1] > a[j]; j--) {
+      uint32_t x = a[j];
+      a[j] = a[j - 1];
+      a[j - 1] = x;
+    }
+}
+
+/* k colors by Lloyd's iterations from quantile seeds; returns how many
+ * stay distinct, sorted ascending */
+static int pal_kmeans(const uint32_t *col, const int *cnt, int n, int k,
+                      uint32_t *c) {
+  uint32_t ord[64];
+  int oc[64], tot = 0;
+  memcpy(ord, col, sizeof(uint32_t) * (size_t)n);
+  sort_u32(ord, n);
+  for (int i = 0; i < n; i++) {
+    int j = 0;
+    while (col[j] != ord[i])
+      j++;
+    oc[i] = cnt[j];
+    tot += cnt[j];
+  }
+  for (int j = 0, i = 0, acc = 0; j < k; j++) {
+    int want = (2 * j + 1) * tot / (2 * k);
+    while (i < n - 1 && acc + oc[i] <= want)
+      acc += oc[i++];
+    c[j] = ord[i];
+  }
+  for (int it = 0; it < 10; it++) {
+    int64_t su[8] = {0}, sv[8] = {0}, sn[8] = {0};
+    for (int i = 0; i < n; i++) {
+      int a = pal_nearest(c, k, ord[i]);
+      su[a] += (int64_t)(ord[i] >> 16) * oc[i];
+      sv[a] += (int64_t)(ord[i] & 0xffff) * oc[i];
+      sn[a] += oc[i];
+    }
+    int moved = 0;
+    for (int j = 0; j < k; j++) {
+      if (!sn[j])
+        continue;
+      uint32_t u = (uint32_t)((su[j] + sn[j] / 2) / sn[j]);
+      uint32_t v = (uint32_t)((sv[j] + sn[j] / 2) / sn[j]);
+      moved |= (u << 16 | v) != c[j];
+      c[j] = u << 16 | v;
+    }
+    if (!moved)
+      break;
+  }
+  sort_u32(c, k);
+  int m = 0;
+  for (int j = 0; j < k; j++)
+    if (!m || c[j] != c[m - 1])
+      c[m++] = c[j];
+  return m;
+}
+
+/* palettes to try: the block's own colors when it has 2 to 8, else k-means
+ * fits from 8 colors down when it has at most 64 */
+static int pal_cands(const aenc_t *E, const tile_t *t, int pl, int fit,
+                     uint32_t cand[7][8], int *csz) {
+  uint32_t col[64];
+  int cnt[64];
+  int n = pal_hist(E, t, pl, col, cnt, fit ? 64 : 8);
+  if (n < 2)
+    return 0;
+  if (n <= 8) {
+    memcpy(cand[0], col, sizeof(uint32_t) * (size_t)n);
+    sort_u32(cand[0], n);
+    csz[0] = n;
+    return 1;
+  }
+  int nc = 0;
+  for (int k = 8; k >= 2; k--) {
+    int m = pal_kmeans(col, cnt, n, k, cand[nc]);
+    if (m >= 2 && (nc == 0 || m < csz[nc - 1]))
+      csz[nc++] = m;
+  }
+  return nc;
+}
+
+/* the decoder's index map, rebuilt from the source as the nearest color;
+ * chroma entries pair pal[1][k] with pal[2][k] */
+static void pal_map(const aenc_t *E, tile_t *t, int pl, const uint16_t *pu,
+                    const uint16_t *pv, int n) {
+  int bw, bh, ow, oh;
+  pal_dims(t, pl, &bw, &bh, &ow, &oh);
+  size_t st = (size_t)E->d.stride[pl];
+  const uint16_t *s = pal_src(E, t, pl), *s2 = pl ? pal_src(E, t, 2) : NULL;
+  uint8_t *m = t->cmap[pl];
+  uint32_t pk[8];
+  for (int k = 0; k < n; k++)
+    pk[k] = pl ? (uint32_t)pu[k] << 16 | pv[k] : pu[k];
+  for (int i = 0; i < oh; i++)
+    for (int j = 0; j < ow; j++) {
+      size_t o = (size_t)i * st + (size_t)j;
+      uint32_t v = pl ? (uint32_t)s[o] << 16 | s2[o] : s[o];
+      m[i * 64 + j] = (uint8_t)pal_nearest(pk, n, v);
     }
   for (int i = 0; i < oh; i++)
     for (int j = ow; j < bw; j++)
       m[i * 64 + j] = m[i * 64 + ow - 1];
   for (int i = oh; i < bh; i++)
     memcpy(m + i * 64, m + (oh - 1) * 64, (size_t)bw);
-  for (int k = 0; k < n; k++)
-    t->pal[0][k] = pal[k];
-  t->pal_y = n;
-}
-
-/* returns the sorted distinct values of the block when there are 2 to 8 */
-static int pal_colors(const aenc_t *E, const tile_t *t, uint16_t *pal) {
-  int bw, bh, ow, oh, n = 0, nv = 1 << E->d.bd;
-  pal_dims(t, &bw, &bh, &ow, &oh);
-  uint8_t seen[4096];
-  memset(seen, 0, (size_t)nv);
-  size_t st = (size_t)E->d.stride[0];
-  const uint16_t *s = E->src[0] + (size_t)t->mi_row * 4 * st + t->mi_col * 4;
-  for (int i = 0; i < oh; i++)
-    for (int j = 0; j < ow; j++) {
-      int v = s[(size_t)i * st + (size_t)j];
-      if (!seen[v]) {
-        seen[v] = 1;
-        if (++n > 8)
-          return 0;
-      }
-    }
-  if (n < 2)
-    return 0;
-  n = 0;
-  for (int v = 0; v < nv; v++)
-    if (seen[v])
-      pal[n++] = (uint16_t)v;
-  return n;
+  for (int k = 0; k < n; k++) {
+    t->pal[pl][k] = pu[k];
+    if (pl)
+      t->pal[2][k] = pv[k];
+  }
+  if (pl)
+    t->pal_uv = n;
+  else
+    t->pal_y = n;
 }
 
 /* codes or prices the color index map in the decoder's wavefront order */
-static int pal_tokens(tenc_t *te, tile_t *t, int n, int write) {
+static int pal_tokens(tenc_t *te, tile_t *t, int pl, int n, int write) {
   int bw, bh, ow, oh, r = 0;
-  pal_dims(t, &bw, &bh, &ow, &oh);
-  const uint8_t *m = t->cmap[0];
-  uint16_t (*cdf)[9] = te->wt->cdf.pcol[0][n - 2];
+  pal_dims(t, pl, &bw, &bh, &ow, &oh);
+  const uint8_t *m = t->cmap[pl];
+  uint16_t (*cdf)[9] = te->wt->cdf.pcol[pl][n - 2];
   int w = flog2((uint32_t)n) + 1, lim = (1 << w) - n, x = m[0];
   if (write) {
     if (x < lim) {
@@ -849,14 +982,15 @@ static int pal_tokens(tenc_t *te, tile_t *t, int n, int write) {
   return r;
 }
 
-static int pal_cache(tile_t *t, uint16_t *cache) {
+static int pal_cache(tile_t *t, int pl, uint16_t *cache) {
   dec_t *d = t->d;
   int r = t->mi_row, c = t->mi_col, an = 0, ln = 0;
+  const uint8_t *ps = pl ? d->pal1 : d->pal0;
   if ((r * 4) % 64)
-    an = d->pal0[(size_t)(r - 1) * (size_t)d->ms + (size_t)c];
+    an = ps[(size_t)(r - 1) * (size_t)d->ms + (size_t)c];
   if (t->avail_l)
-    ln = d->pal0[(size_t)r * (size_t)d->ms + (size_t)c - 1];
-  const uint16_t *ac = t->apal[c][0], *lc = t->lpal[r & 31][0];
+    ln = ps[(size_t)r * (size_t)d->ms + (size_t)c - 1];
+  const uint16_t *ac = t->apal[c][pl], *lc = t->lpal[r & 31][pl];
   int ai = 0, li = 0, n = 0;
   while (ai < an && li < ln) {
     int a = ac[ai], l = lc[li];
@@ -881,17 +1015,21 @@ static int pal_cache(tile_t *t, uint16_t *cache) {
   return n;
 }
 
-/* inverse of the decoder's read_palette_colors for a luma palette */
-static void w_pal_colors(tenc_t *te, tile_t *t, const uint16_t *pal, int n) {
-  int bd = t->d->bd;
+/* inverse of the decoder's read_palette_colors; returns the bits, and
+ * writes them when te is set (no cache when t is NULL) */
+static int w_pal_colors(tenc_t *te, tile_t *t, int bd, int pl,
+                        const uint16_t *pal, int n) {
   uint16_t cache[16];
-  int cn = pal_cache(t, cache), used = 0, rem[8], nr = 0;
+  int cn = t ? pal_cache(t, pl, cache) : 0, used = 0, rem[8], nr = 0;
+  int bits0 = 0, one = pl == 0;
   uint8_t take[8] = {0};
   for (int i = 0; i < cn && used < n; i++) {
     int k = 0;
     while (k < n && (pal[k] != cache[i] || take[k]))
       k++;
-    wbit(te, k < n);
+    if (te)
+      wbit(te, k < n);
+    bits0++;
     if (k < n) {
       take[k] = 1;
       used++;
@@ -901,28 +1039,81 @@ static void w_pal_colors(tenc_t *te, tile_t *t, const uint16_t *pal, int n) {
     if (!take[k])
       rem[nr++] = pal[k];
   if (!nr)
-    return;
-  wlit(te, rem[0], bd);
+    return bits0;
+  if (te)
+    wlit(te, rem[0], bd);
+  bits0 += bd;
   if (nr == 1)
-    return;
-  int top = (1 << bd) - 1;
+    return bits0;
+  int top = (1 << bd) - one;
   for (int b2 = 0; b2 < 4; b2++) {
     int bits = bd - 3 + b2, ok = 1;
     for (int i = 1; i < nr && ok; i++) {
-      if (rem[i] - rem[i - 1] - 1 >= (1 << bits))
+      if (rem[i] - rem[i - 1] - one >= (1 << bits))
         ok = 0;
       bits = imin(bits, clog2(top - rem[i]));
     }
     if (!ok && b2 < 3)
       continue;
-    wlit(te, b2, 2);
+    if (te)
+      wlit(te, b2, 2);
+    bits0 += 2;
     bits = bd - 3 + b2;
     for (int i = 1; i < nr; i++) {
-      wlit(te, rem[i] - rem[i - 1] - 1, bits);
+      if (te)
+        wlit(te, rem[i] - rem[i - 1] - one, bits);
+      bits0 += bits;
       bits = imin(bits, clog2(top - rem[i]));
     }
-    return;
+    break;
   }
+  return bits0;
+}
+
+/* V colors raw, or as wrapped signed deltas when that is shorter */
+static int w_pal_v(tenc_t *te, int bd, const uint16_t *v, int n) {
+  int mx = 1 << bd, dv[8], best = -1, bb = 0;
+  for (int i = 1; i < n; i++) {
+    int x = v[i] - v[i - 1];
+    if (x > mx / 2)
+      x -= mx;
+    else if (x < -mx / 2)
+      x += mx;
+    dv[i] = x;
+  }
+  int raw = 1 + n * bd;
+  for (int b2 = 0; b2 < 4 && n > 1; b2++) {
+    int bits = bd - 4 + b2, ok = 1, cost = 1 + 2 + bd;
+    for (int i = 1; i < n && ok; i++) {
+      if (iabs(dv[i]) >= (1 << bits))
+        ok = 0;
+      cost += bits + (dv[i] != 0);
+    }
+    if (ok && (best < 0 || cost < best)) {
+      best = cost;
+      bb = b2;
+    }
+  }
+  if (best < 0 || best >= raw) {
+    if (te) {
+      wbit(te, 0);
+      for (int i = 0; i < n; i++)
+        wlit(te, v[i], bd);
+    }
+    return raw;
+  }
+  if (te) {
+    int bits = bd - 4 + bb;
+    wbit(te, 1);
+    wlit(te, bb, 2);
+    wlit(te, v[0], bd);
+    for (int i = 1; i < n; i++) {
+      wlit(te, iabs(dv[i]), bits);
+      if (dv[i])
+        wbit(te, dv[i] < 0);
+    }
+  }
+  return best;
 }
 
 static void w_block(tenc_t *te, int r, int c, int bs) {
@@ -946,7 +1137,13 @@ static void w_block(tenc_t *te, int r, int c, int bs) {
   b.pal_n = (uint8_t)log_get(te);
   for (int i = 0; i < b.pal_n; i++)
     b.pal[i] = (uint16_t)log_get(te);
+  b.pal_uv = (uint8_t)log_get(te);
+  for (int i = 0; i < b.pal_uv; i++) {
+    b.palu[i] = (uint16_t)log_get(te);
+    b.palv[i] = (uint16_t)log_get(te);
+  }
   t->pal_y = b.pal_n;
+  t->pal_uv = b.pal_uv;
   t->ymode = b.ymode;
   t->uvmode = b.uvmode;
   t->use_fi = b.use_fi;
@@ -988,26 +1185,36 @@ static void w_block(tenc_t *te, int r, int c, int bs) {
       wsym(te, cd->paly[bctx][pal_ctx(t)], b.pal_n > 0, 2);
       if (b.pal_n) {
         wsym(te, cd->palys[bctx], b.pal_n - 2, 7);
-        w_pal_colors(te, t, b.pal, b.pal_n);
+        w_pal_colors(te, t, d->bd, 0, b.pal, b.pal_n);
       }
     }
-    if (t->has_chroma && b.uvmode == DC_PRED)
-      wsym(te, cd->paluv[b.pal_n > 0], 0, 2);
+    if (t->has_chroma && b.uvmode == DC_PRED) {
+      wsym(te, cd->paluv[b.pal_n > 0], b.pal_uv > 0, 2);
+      if (b.pal_uv) {
+        wsym(te, cd->paluvs[bctx], b.pal_uv - 2, 7);
+        w_pal_colors(te, t, d->bd, 1, b.palu, b.pal_uv);
+        w_pal_v(te, d->bd, b.palv, b.pal_uv);
+      }
+    }
   }
   if (fi_ok(t)) {
     wsym(te, cd->fi[bs], b.use_fi, 2);
     if (b.use_fi)
       wsym(te, cd->fim, b.fi_mode, 5);
   }
-  if (b.pal_n) {
-    pal_map(te->E, t, b.pal, b.pal_n);
-    pal_tokens(te, t, b.pal_n, 1);
+  for (int pl = 0; pl < 2; pl++) {
+    int n = pl ? b.pal_uv : b.pal_n;
+    const uint16_t *pc = pl ? b.palu : b.pal;
+    if (!n)
+      continue;
+    pal_map(te->E, t, pl, pc, b.palv, n);
+    pal_tokens(te, t, pl, n, 1);
     for (int x = 0; x < t->bw4; x++)
       for (int k = 0; k < 8; k++)
-        t->apal[c + x][0][k] = k < b.pal_n ? b.pal[k] : 0;
+        t->apal[c + x][pl][k] = k < n ? pc[k] : 0;
     for (int y = 0; y < t->bh4; y++)
       for (int k = 0; k < 8; k++)
-        t->lpal[(r + y) & 31][0][k] = k < b.pal_n ? b.pal[k] : 0;
+        t->lpal[(r + y) & 31][pl][k] = k < n ? pc[k] : 0;
   }
   if (!t->lossless && bs > BLOCK_4X4 && f->tx_select) {
     int maxr = Max_Tx_Size_Rect[bs], depth = Max_Tx_Depth[bs];
@@ -1671,13 +1878,13 @@ static void pred_txb(tile_t *t, int plane, int bx, int by, int txsz, int x,
   int row = (sy << ssy) >> 2, col = (sx << ssx) >> 2;
   int sbr = row & 15, sbc = col & 15;
   int stx = Tx_Width[txsz] >> 2, sty = Tx_Height[txsz] >> 2;
-  if (plane == 0 && t->pal_y) {
-    size_t st = (size_t)d->stride[0];
-    uint16_t *o = d->pl[0] + (size_t)sy * st + (size_t)sx;
-    const uint8_t *m = t->cmap[0] + y * 4 * 64 + x * 4;
+  if (plane == 0 ? t->pal_y : t->pal_uv) {
+    size_t st = (size_t)d->stride[plane];
+    uint16_t *o = d->pl[plane] + (size_t)sy * st + (size_t)sx;
+    const uint8_t *m = t->cmap[plane > 0] + y * 4 * 64 + x * 4;
     for (int i = 0; i < Tx_Height[txsz]; i++)
       for (int j = 0; j < Tx_Width[txsz]; j++)
-        o[(size_t)i * st + (size_t)j] = t->pal[0][m[i * 64 + j]];
+        o[(size_t)i * st + (size_t)j] = t->pal[plane][m[i * 64 + j]];
     return;
   }
   int cfl = plane > 0 && t->uvmode == UV_CFL_PRED;
@@ -2154,9 +2361,16 @@ static int64_t search_luma(tenc_t *te, int depth, node_t *nd, int *rate) {
         break;
     }
   }
-  uint16_t pal[8];
-  int pn = pal_ok(t) ? pal_colors(E, t, pal) : 0;
-  if (pn) {
+  uint32_t cand[7][8];
+  int csz[7];
+  int nc = pal_ok(t) ? pal_cands(E, t, 0, te->sp.palfit, cand, csz) : 0;
+  int64_t prevj = JMAX, worse = 0;
+  for (int ci = 0; ci < nc && worse < 2; ci++) {
+    uint16_t pal[8];
+    int pn = csz[ci];
+    for (int k = 0; k < pn; k++)
+      pal[k] = (uint16_t)cand[ci][k];
+    int64_t cj = JMAX;
     const dec_t *d = t->d;
     int r = t->mi_row, cc = t->mi_col;
     int am = Intra_Mode_Context[t->avail_u ? MI(ymode, r - 1, cc) : DC_PRED];
@@ -2165,11 +2379,12 @@ static int64_t search_luma(tenc_t *te, int depth, node_t *nd, int *rate) {
     t->ymode = DC_PRED;
     t->angle_y = 0;
     t->use_fi = 0;
-    pal_map(E, t, pal, pn);
+    pal_map(E, t, 0, pal, NULL, pn);
     int pr = te->k.ym[am][lm][DC_PRED] +
              symcost(te->wt->cdf.paly[bctx][pal_ctx(t)], 1, 2) +
              symcost(te->wt->cdf.palys[bctx], pn - 2, 7) +
-             256 * (nb + (nb - 3) * (pn - 1)) + pal_tokens(te, t, pn, 0);
+             256 * w_pal_colors(NULL, NULL, nb, 0, pal, pn) +
+             pal_tokens(te, t, 0, pn, 0);
     int tx = maxr;
     for (int k = 0; k < ntx; k++, tx = Split_Tx_Size[tx]) {
       ctx_load(te, 0, cbuf);
@@ -2179,6 +2394,7 @@ static int64_t search_luma(tenc_t *te, int depth, node_t *nd, int *rate) {
       enc_plane(te, 0, tx, 0, *cur, &D, &R, NULL);
       R += pr + txd_cost(te, t, tx);
       int64_t j = D + ((E->lam * R) >> 8);
+      cj = j < cj ? j : cj;
       if (j < best) {
         best = j;
         bestr = R;
@@ -2194,9 +2410,11 @@ static int64_t search_luma(tenc_t *te, int depth, node_t *nd, int *rate) {
       if (tx == TX_4X4)
         break;
     }
+    worse = cj > prevj ? worse + 1 : 0;
+    prevj = cj;
   }
   if (b->pal_n)
-    pal_map(E, t, b->pal, b->pal_n);
+    pal_map(E, t, 0, b->pal, NULL, b->pal_n);
   else
     t->pal_y = 0;
   t->ymode = b->ymode;
@@ -2370,6 +2588,56 @@ static int64_t search_chroma(tenc_t *te, int depth, node_t *nd, int *rate) {
       swap_st(&te->scr[depth][2], &nd->st[2]);
     }
   }
+  uint32_t cand[7][8];
+  int csz[7];
+  int nc = pal_ok(t) ? pal_cands(E, t, 1, te->sp.palfit, cand, csz) : 0;
+  int64_t prevj = JMAX, worse = 0;
+  for (int ci = 0; ci < nc && worse < 2; ci++) {
+    uint16_t pu[8], pv[8];
+    int pn = csz[ci];
+    for (int k = 0; k < pn; k++) {
+      pu[k] = (uint16_t)(cand[ci][k] >> 16);
+      pv[k] = (uint16_t)(cand[ci][k] & 0xffff);
+    }
+    for (int p = 1; p < 3; p++) {
+      ctx_load(te, p, cbuf[p - 1]);
+      memcpy(t->bdec[p], bd[p - 1], sizeof(bd[0]));
+    }
+    const cdf_t *cw = &te->wt->cdf;
+    int bctx = Mi_Width_Log2[bs] + Mi_Height_Log2[bs] - 2, nb = t->d->bd;
+    t->uvmode = DC_PRED;
+    t->angle_uv = 0;
+    t->cfl_u = t->cfl_v = 0;
+    pal_map(E, t, 1, pu, pv, pn);
+    int R = uvmode_cost(te, t, DC_PRED, 0, 0, 0) -
+            symcost(cw->paluv[t->pal_y > 0], 0, 2) +
+            symcost(cw->paluv[t->pal_y > 0], 1, 2) +
+            symcost(cw->paluvs[bctx], pn - 2, 7) +
+            256 * (w_pal_colors(NULL, NULL, nb, 1, pu, pn) +
+                   w_pal_v(NULL, nb, pv, pn)) +
+            pal_tokens(te, t, 1, pn, 0);
+    int64_t D1, D2;
+    int R1, R2;
+    enc_plane(te, 1, tx, 0, te->scr[depth][1], &D1, &R1, NULL);
+    enc_plane(te, 2, tx, 0, te->scr[depth][2], &D2, &R2, NULL);
+    R += R1 + R2;
+    int64_t j = ((D1 + D2) * E->wchroma >> 8) + ((E->lam * R) >> 8);
+    worse = j > prevj ? worse + 1 : 0;
+    prevj = j;
+    if (j < best) {
+      best = j;
+      bestr = R;
+      b->uvmode = DC_PRED;
+      b->auv = 0;
+      b->cfl_u = b->cfl_v = 0;
+      b->pal_uv = (uint8_t)pn;
+      memcpy(b->palu, pu, sizeof(pu));
+      memcpy(b->palv, pv, sizeof(pv));
+      swap_st(&te->scr[depth][1], &nd->st[1]);
+      swap_st(&te->scr[depth][2], &nd->st[2]);
+    }
+    t->pal_uv = 0;
+  }
   for (int p = 1; p < 3; p++) {
     ctx_load(te, p, cbuf[p - 1]);
     memcpy(t->bdec[p], bd[p - 1], sizeof(bd[0]));
@@ -2378,6 +2646,8 @@ static int64_t search_chroma(tenc_t *te, int depth, node_t *nd, int *rate) {
   t->angle_uv = b->auv;
   t->cfl_u = b->cfl_u;
   t->cfl_v = b->cfl_v;
+  if (b->pal_uv)
+    pal_map(E, t, 1, b->palu, b->palv, b->pal_uv);
   enc_plane(te, 1, tx, 1, nd->st[1], NULL, NULL, NULL);
   enc_plane(te, 2, tx, 1, nd->st[2], NULL, NULL, NULL);
   *rate = bestr;
@@ -2404,6 +2674,7 @@ static void commit_mi(tenc_t *te, const blk_t *b) {
     memset(d->misz + o, b->bs, (size_t)t->bw4);
     memset(d->itx + o, t->lossless ? TX_4X4 : b->txsz, (size_t)t->bw4);
     memset(d->pal0 + o, b->pal_n, (size_t)t->bw4);
+    memset(d->pal1 + o, b->pal_uv, (size_t)t->bw4);
   }
 }
 
@@ -2480,11 +2751,12 @@ static void snap_take(tenc_t *te, snap_t *s, int r, int c, int bs, int load) {
         memcpy(b, a, (size_t)w4);
     }
   }
-  uint8_t *arrs[6] = {d->ymode, d->uvmode, d->skip, d->misz, d->itx, d->pal0};
-  for (int k = 0; k < 6; k++)
+  uint8_t *arrs[7] = {d->ymode, d->uvmode, d->skip, d->misz,
+                      d->itx,   d->pal0,   d->pal1};
+  for (int k = 0; k < 7; k++)
     for (int y = 0; y < bh4; y++) {
       uint8_t *a = arrs[k] + (size_t)(r + y) * (size_t)d->ms + (size_t)c;
-      uint8_t *b = s->mi[k == 5 ? 8 : k] + y * bw4;
+      uint8_t *b = s->mi[k >= 5 ? k + 3 : k] + y * bw4;
       if (load)
         memcpy(a, b, (size_t)bw4);
       else
@@ -2650,6 +2922,11 @@ static void log_blk(tenc_t *te, const blk_t *b, txs_t *const *st, int r,
   log_put(te, b->pal_n);
   for (int i = 0; i < b->pal_n; i++)
     log_put(te, b->pal[i]);
+  log_put(te, b->pal_uv);
+  for (int i = 0; i < b->pal_uv; i++) {
+    log_put(te, b->palu[i]);
+    log_put(te, b->palv[i]);
+  }
   if (b->skip)
     return;
   int bw4 = Num_4x4_Blocks_Wide[b->bs], bh4 = Num_4x4_Blocks_High[b->bs];
@@ -4071,6 +4348,33 @@ static int screen_like(const aenc_t *E) {
   return all && few * 20 > all;
 }
 
+/* k-means palettes only pay off on drawn content: 16x16 blocks of 2 to 4
+ * values with sharp steps (text, UI). Smooth photos have none. */
+static int graphics_like(const aenc_t *E) {
+  size_t st = (size_t)E->d.stride[0];
+  int64_t sharp = 0, all = 0;
+  int step = 32 << (E->d.bd - 8);
+  for (int y = 0; y + 16 <= E->h; y += 16)
+    for (int x = 0; x + 16 <= E->w; x += 16) {
+      uint16_t v[5];
+      int n = 0, lo = 65535, hi = 0;
+      for (int i = 0; i < 16 && n <= 4; i++)
+        for (int j = 0; j < 16 && n <= 4; j++) {
+          uint16_t p = E->src[0][(size_t)(y + i) * st + (size_t)(x + j)];
+          int k = 0;
+          lo = imin(lo, p);
+          hi = imax(hi, p);
+          while (k < n && v[k] != p)
+            k++;
+          if (k == n)
+            v[n++] = p;
+        }
+      sharp += n >= 2 && n <= 4 && hi - lo >= step;
+      all++;
+    }
+  return all && sharp * 100 > all;
+}
+
 static void pick_speed(aenc_t *E) {
   speed_t *s = &E->sp;
   int e = E->effort;
@@ -4089,6 +4393,7 @@ static void pick_speed(aenc_t *E) {
   s->lr = e >= 4;
   s->lr_sets = e <= 6 ? 0 : e == 7 ? 4 : e == 8 ? 8 : 16;
   s->lr_sizes = e >= 9;
+  s->palfit = e >= 4;
 }
 
 static int quality_qindex(int q) {
@@ -4359,6 +4664,7 @@ int pd_av1_encode(const pd_av1_enc_cfg *cfg, const uint16_t *const plane[3],
     E->wchroma = 256;
   }
   f->sct = screen_like(E);
+  E->sp.palfit = E->sp.palfit && f->sct && graphics_like(E);
   init_cdfs(&d->cdf0, f->base_q);
   E->ntiles = f->tcols * f->trows;
   E->te = (tenc_t *)calloc((size_t)E->ntiles, sizeof(tenc_t));
