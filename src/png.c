@@ -1167,7 +1167,7 @@ static png_plan plan_for(int effort, int lowbits) {
   if (effort < 0) effort = 0;
   if (effort > 9) effort = 9;
   static const int te[10] = {0, 0, 0, 2, 2, 3, 3, 4, 5, 6};
-  static const int fe[10] = {1, 3, 5, 5, 6, 6, 6, 8, 9, 9};
+  static const int fe[10] = {1, 3, 5, 5, 6, 6, 7, 8, 9, 9};
   static const int fin[10] = {1, 1, 1, 1, 1, 2, 2, 2, 3, 4};
   p.trial_effort = te[effort];
   p.final_effort = fe[effort];

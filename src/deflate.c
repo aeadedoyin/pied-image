@@ -1293,6 +1293,17 @@ nomem:
   return PD_ERR_NOMEM;
 }
 
+static int seed_lazy(const chunk *ck, size_t hist, symvec *out) {
+  mfind lz;
+  int err = mf_init(&lz, ck->buf, 64, 258);
+  if (err) return err;
+  for (size_t p = hist; p < ck->start; p++)
+    if (p + MINM <= ck->end) mf_insert(&lz, (int32_t)p);
+  err = parse_lazy(&lz, (int32_t)ck->start, (int32_t)ck->end, 1, out);
+  free(lz.head);
+  return err;
+}
+
 static void chunk_job(void *ctx, int idx) {
   chunk *ck = (chunk *)ctx + idx;
   effort_cfg cfg = cfg_for(ck->effort);
@@ -1303,8 +1314,20 @@ static void chunk_job(void *ctx, int idx) {
     if (p + MINM <= ck->end) mf_insert(&mf, (int32_t)p);
   int32_t s = (int32_t)ck->start, e = (int32_t)ck->end;
 
-  if (!cfg.iters) {
+  int quick = !cfg.iters;
+  if (!ck->err && ck->effort == 7) {
+    ck->err = seed_lazy(ck, hist, &ck->syms);
+    if (!ck->err) {
+      histo h;
+      memset(&h, 0, sizeof(h));
+      for (int32_t p = s; p < e; p++) h.lit[ck->buf[p]]++;
+      double lit = (double)dyn_block_bits(&h);
+      quick = lit < (double)syms_bits(ck->syms.s, ck->syms.n);
+    }
+  } else if (quick) {
     ck->err = parse_lazy(&mf, s, e, cfg.lazy, &ck->syms);
+  }
+  if (ck->err || quick) {
     free(mf.head);
     if (ck->err) return;
     size_t seg = ck->effort <= 3 ? 4096 : 1024;
@@ -1321,19 +1344,16 @@ static void chunk_job(void *ctx, int idx) {
   symvec seed = {0}, best = {0}, out = {0};
   if (!cost || !from) ck->err = PD_ERR_NOMEM;
   if (!ck->err) ck->err = cache_build(&mf, s, e, &mc);
-  if (!ck->err) {
-    mfind lz;
-    if (!(ck->err = mf_init(&lz, ck->buf, 64, 258))) {
-      for (size_t p = hist; p < ck->start; p++)
-        if (p + MINM <= ck->end) mf_insert(&lz, (int32_t)p);
-      ck->err = parse_lazy(&lz, s, e, 1, &seed);
-      free(lz.head);
-    }
+  if (!ck->err && ck->effort == 7) {
+    seed = ck->syms;
+    ck->syms = (symvec){0};
+  } else if (!ck->err) {
+    ck->err = seed_lazy(ck, hist, &seed);
   }
   if (!ck->err)
     ck->err = optimize_range(ck->buf, s, &mc, s, e, cfg.iters, seed.s,
                              seed.n, cost, from, &best);
-  if (!ck->err) {
+  if (!ck->err && ck->effort > 7) {
     /* a lazy seed traps photo data in match-heavy parses */
     symvec ls = {0}, lb = {0};
     for (int32_t p = s; p < e && !ck->err; p++)
