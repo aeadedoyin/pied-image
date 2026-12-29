@@ -1320,7 +1320,11 @@ int pd_png_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
     ex[0].len = (uint32_t)iccp.n;
     nex = 1;
   }
-  int err = png_encode_ex(img, o, ex, nex, out);
+  pd_image q;
+  int err = PD_OK, reduce = o && o->palette > 0;
+  if (reduce) err = pd_quantize(img, o->palette, o->quality, &q);
+  if (!err) err = png_encode_ex(reduce ? &q : img, o, ex, nex, out);
+  if (reduce && !err) pd_image_free(&q);
   pd_buf_free(&iccp);
   return err;
 }

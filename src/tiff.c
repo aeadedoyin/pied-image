@@ -626,7 +626,7 @@ typedef struct {
 } ent;
 
 int pd_tiff_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
-  pd_options dflt = {90, 6, 0, 0, 0, 0, 0};
+  pd_options dflt = {90, 6, 0, 0, 0, 0, 0, 0};
   if (!o) o = &dflt;
   uint32_t ch = img->channels, W = img->width, H = img->height;
   size_t rb = (size_t)W * ch * (img->depth / 8);

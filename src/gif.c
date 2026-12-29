@@ -1142,9 +1142,30 @@ static int palettize(const uint8_t *rgba, uint32_t w, uint32_t h,
   return PD_OK;
 }
 
+int pd_quantize_opaque(pd_image *im, int colors, int quality) {
+  size_t npix = (size_t)im->width * im->height;
+  pd_image_info info;
+  pd_image_analyze(im, &info);
+  if (info.ncolors <= colors) return PD_OK;
+  uint8_t pal[768];
+  uint8_t *idx = (uint8_t *)malloc(npix);
+  if (!idx) return PD_ERR_NOMEM;
+  int n = quantize(im->pixels, npix, colors, pal);
+  int k = quality <= 40    ? 0
+          : quality >= 100 ? 4096
+                           : (quality - 40) * 4096 / 60;
+  int err = n < 1 ? PD_ERR_NOMEM
+                  : map_pixels(im->pixels, im->width, im->height, pal, n, -1, k,
+                               idx);
+  for (size_t i = 0; i < npix && !err; i++)
+    memcpy(im->pixels + i * 4, pal + idx[i] * 3, 3);
+  free(idx);
+  return err;
+}
+
 int pd_gif_encode(const pd_image *img, const pd_options *o, pd_buf *out) {
   if (img->width > 65535 || img->height > 65535) return PD_ERR_LIMIT;
-  pd_options dflt = {90, 6, 0, 0, 0, 0, 0};
+  pd_options dflt = {90, 6, 0, 0, 0, 0, 0, 0};
   if (!o) o = &dflt;
   pd_image rgba;
   int err = pd_image_convert(img, 4, 8, &rgba);
@@ -1416,7 +1437,7 @@ static int write_anim(pd_buf *out, const pd_anim *a, const anim_frame *fr,
 int pd_gif_encode_anim(const pd_anim *a, const pd_options *o, pd_buf *out) {
   if (!a->count || !a->width || !a->height) return PD_ERR_ARG;
   if (a->width > 65535 || a->height > 65535) return PD_ERR_LIMIT;
-  pd_options dflt = {90, 6, 0, 0, 0, 0, 0};
+  pd_options dflt = {90, 6, 0, 0, 0, 0, 0, 0};
   if (!o) o = &dflt;
   uint32_t cw = a->width, ch = a->height;
   size_t npix = (size_t)cw * ch, cbytes = npix * 4;
@@ -1614,7 +1635,7 @@ static int keep_app(const uint8_t *d, size_t n, size_t pos) {
 
 int pd_gif_optimize(const uint8_t *d, size_t n, const pd_options *o,
                     pd_buf *out) {
-  pd_options dflt = {90, 6, 0, 0, 0, 0, 0};
+  pd_options dflt = {90, 6, 0, 0, 0, 0, 0, 0};
   if (!o) o = &dflt;
   if (n < 13 || memcmp(d, "GIF8", 4) || (d[4] != '7' && d[4] != '9') ||
       d[5] != 'a')

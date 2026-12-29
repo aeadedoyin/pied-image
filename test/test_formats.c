@@ -544,7 +544,7 @@ static void craft_tiff_oldlzw(void) {
       g.pixels[y * w + x] = (uint8_t)((x * 4 + y * 5 + (x * y) / 7) & 255);
   for (int i = 0; i < 256; i++) g.pixels[i] = (uint8_t)i;
   pd_buf gif = {0};
-  pd_options o = {90, 1, 1, 0, 0, 0, 0};
+  pd_options o = {90, 1, 1, 0, 0, 0, 0, 0};
   pd_gif_encode(&g, &o, &gif);
   size_t pos = 13 + 768 + 10;
   if (gif.p[pos] != 8) {
@@ -970,7 +970,7 @@ static void synth(pd_image *img, uint32_t w, uint32_t h, uint32_t ch,
 }
 
 static void selftest(void) {
-  pd_options o = {90, 6, 0, 0, 0, 0, 0};
+  pd_options o = {90, 6, 0, 0, 0, 0, 0, 0};
   const char *lossless[] = {"bmp", "tga", "pnm", "tiff", "qoi"};
   for (int f = 0; f < 5; f++)
     for (uint32_t ch = 1; ch <= 4; ch++)
@@ -1278,7 +1278,7 @@ static void suite(void) {
     pd_image a;
     if (!load_pam(S, &a)) {
       pd_image_set_icc(&a, prof, sizeof(prof));
-      pd_options o = {90, 6, 0, 0, 0, 0, 0};
+      pd_options o = {90, 6, 0, 0, 0, 0, 0, 0};
       pd_buf b = {0};
       pd_tiff_encode(&a, &o, &b);
       write_file(OUT "enc_icc.tif", b.p, b.n);
@@ -1314,7 +1314,7 @@ static void suite(void) {
   craft_ico_png(OUT "src_ico256.pam", "craft_png256.ico");
 
   /* pied encoders read back by magick */
-  pd_options o = {90, 6, 0, 0, 0, 0, 0};
+  pd_options o = {90, 6, 0, 0, 0, 0, 0, 0};
   const char *srcs[][2] = {{S, "rgb"},       {SA, "rgba"},  {SG, "gray"},
                            {SGA, "graya"},   {S16, "rgb16"}, {SA16, "rgba16"},
                            {SG16, "gray16"}, {SP, "pal16"}, {SBA, "binalpha"}};
@@ -1355,7 +1355,7 @@ static void gif_quality(const char *src) {
   if (load_pam(src, &a)) return;
   int qs[3] = {30, 90, 100};
   for (int i = 0; i < 3; i++) {
-    pd_options o = {qs[i], 6, 0, 0, 0, 0, 0};
+    pd_options o = {qs[i], 6, 0, 0, 0, 0, 0, 0};
     pd_buf b = {0};
     pd_gif_encode(&a, &o, &b);
     pd_image d;
@@ -1390,7 +1390,7 @@ static void gifopt(const char *path, int strip) {
   size_t n;
   uint8_t *d = read_file(path, &n);
   if (!d) return;
-  pd_options o = {90, 6, 0, 0, strip, 0, 0};
+  pd_options o = {90, 6, 0, 0, strip, 0, 0, 0};
   pd_buf b = {0};
   struct timespec t0, t1;
   clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -1591,7 +1591,7 @@ static void fuzz_one(const char *path, int iters) {
     }
     if (fi == fmt_index("gif") && (it & 3) == 0) {
       pd_buf b = {0};
-      pd_options o = {90, 2, 1, 0, it & 8 ? 1 : 0, 0, 0};
+      pd_options o = {90, 2, 1, 0, it & 8 ? 1 : 0, 0, 0, 0};
       if (!pd_gif_optimize(m, len, &o, &b)) {
         pd_image x;
         if (!pd_gif_decode(b.p, b.n, &x)) pd_image_free(&x);
@@ -1636,7 +1636,7 @@ static void bench(const char *path, int reps) {
   double mp = (double)img.width * img.height / 1e6;
   printf("BENCH %s decode %ux%u: %.2f ms (%.0f MP/s)\n", path, img.width,
          img.height, dt, mp / (dt / 1e3));
-  pd_options o = {90, 6, 0, 0, 0, 0, 0};
+  pd_options o = {90, 6, 0, 0, 0, 0, 0, 0};
   pd_buf b = {0};
   t0 = now_ms();
   for (int i = 0; i < reps; i++) {
