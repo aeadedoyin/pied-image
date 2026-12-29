@@ -302,10 +302,9 @@ typedef struct {
 /* quantized levels of one plane of a block, transform blocks in order */
 typedef struct {
   int n, nlv;
-  uint16_t eob[256];
-  uint8_t type[256];
-  int32_t off[256];
-  int32_t *lv;
+  int32_t *lv, *off;
+  uint16_t *eob;
+  uint8_t *type;
 } txs_t;
 
 typedef struct {
@@ -343,6 +342,7 @@ typedef struct {
   cost_t k;
   node_t *nodes[5];
   txs_t *scr[5][3], *best[5][3];
+  uint8_t *stmem; /* backs every txs_t of this tile */
   snap_t *snap[5][2];
   pd_buf log;
   size_t lpos;
@@ -3752,31 +3752,6 @@ static void write_tile(tenc_t *te) {
   }
 }
 
-static void search_tile(void *ctx, int i) {
-  aenc_t *E = (aenc_t *)ctx;
-  tenc_t *te = &E->te[i];
-  tile_t *t = te->t, *w = te->wt;
-  tile_reset(te, t, te->ctxbuf[0]);
-  tile_reset(te, w, te->ctxbuf[1]);
-  for (int r = t->r0; r < t->r1 && !te->err; r += 16) {
-    memset(t->llvl, 0, sizeof(t->llvl));
-    memset(t->ldc, 0, sizeof(t->ldc));
-    memset(w->llvl, 0, sizeof(w->llvl));
-    memset(w->ldc, 0, sizeof(w->ldc));
-    for (int c = t->c0; c < t->c1 && !te->err; c += 16) {
-      fill_costs(&te->k, &w->cdf);
-      sb_bdec(t, r, c);
-      search_part(te, 0, 0, 0, r, c, BLOCK_64X64);
-      size_t start = te->log.n / 4;
-      log_tree(te, 0, 0, 0, r, c, BLOCK_64X64);
-      te->lpos = start;
-      te->ec = NULL;
-      te->cdef_done = 0;
-      w_part(te, r, c, BLOCK_64X64);
-    }
-  }
-}
-
 typedef struct {
   aenc_t *E;
   int pass, plane;
@@ -4439,102 +4414,106 @@ static void setup_tiles(aenc_t *E) {
   f->trows = i;
 }
 
-static void free_te(tenc_t *te) {
-  if (te->wt)
-    free(te->wt->apal);
+static void free_search(tenc_t *te) {
   free(te->t);
-  free(te->wt);
   free(te->ctxbuf[0]);
-  free(te->ctxbuf[1]);
+  free(te->rcy);
+  free(te->rcu);
+  free(te->stmem);
+  te->t = NULL;
+  te->ctxbuf[0] = NULL;
+  te->rcy = te->rcu = NULL;
+  te->stmem = NULL;
   for (int dd = 0; dd < 5; dd++) {
-    if (te->nodes[dd]) {
-      int nn = 1 << (2 * dd);
-      for (int i = 0; i < nn; i++)
-        for (int p = 0; p < 3; p++) {
-          txs_t *all[5] = {te->nodes[dd][i].st[p],
-                           te->nodes[dd][i].hvst[0][0][p],
-                           te->nodes[dd][i].hvst[0][1][p],
-                           te->nodes[dd][i].hvst[1][0][p],
-                           te->nodes[dd][i].hvst[1][1][p]};
-          for (int k = 0; k < 5; k++)
-            if (all[k]) {
-              free(all[k]->lv);
-              free(all[k]);
-            }
-        }
-      free(te->nodes[dd]);
-    }
-    for (int p = 0; p < 3; p++)
-      if (te->scr[dd][p]) {
-        free(te->scr[dd][p]->lv);
-        free(te->scr[dd][p]);
-      }
+    free(te->nodes[dd]);
+    te->nodes[dd] = NULL;
     for (int k = 0; k < 2; k++)
       if (te->snap[dd][k]) {
         for (int p = 0; p < 3; p++)
           free(te->snap[dd][k]->pix[p]);
         free(te->snap[dd][k]);
+        te->snap[dd][k] = NULL;
       }
   }
-  pd_buf_free(&te->log);
-  free(te->rcy);
-  free(te->rcu);
 }
 
-static txs_t *new_st(int area) {
-  txs_t *s = (txs_t *)calloc(1, sizeof(txs_t));
-  if (!s)
-    return NULL;
-  s->lv = (int32_t *)malloc((size_t)area * sizeof(int32_t));
-  if (!s->lv) {
-    free(s);
-    return NULL;
-  }
+static void free_te(tenc_t *te) {
+  free_search(te);
+  if (te->wt)
+    free(te->wt->apal);
+  free(te->wt);
+  free(te->ctxbuf[1]);
+  pd_buf_free(&te->log);
+}
+
+static size_t st_size(int area) {
+  size_t a = (size_t)area, n = a / 16;
+  return (sizeof(txs_t) + a * 4 + n * 7 + 7) & ~(size_t)7;
+}
+
+static txs_t *new_st(uint8_t **mem, int area) {
+  size_t a = (size_t)area, n = a / 16;
+  txs_t *s = (txs_t *)*mem;
+  *mem += st_size(area);
+  s->lv = (int32_t *)(s + 1);
+  s->off = s->lv + a;
+  s->eob = (uint16_t *)(s->off + n);
+  s->type = (uint8_t *)(s->eob + n);
   return s;
 }
 
-static int alloc_te(aenc_t *E, tenc_t *te, int ti) {
+static tile_t *new_tile(aenc_t *E, int ti) {
   fh_t *f = &E->d.f;
+  tile_t *t = (tile_t *)calloc(1, sizeof(tile_t));
+  if (!t)
+    return NULL;
+  int tr = ti / f->tcols, tc = ti % f->tcols;
+  t->d = &E->d;
+  t->r0 = f->rstart[tr];
+  t->r1 = f->rstart[tr + 1];
+  t->c0 = f->cstart[tc];
+  t->c1 = f->cstart[tc + 1];
+  t->cur_q = f->base_q;
+  return t;
+}
+
+static int alloc_te(aenc_t *E, tenc_t *te, int ti) {
+  size_t cols = (size_t)E->d.ms + 64;
   te->E = E;
   te->sp = E->sp;
-  te->t = (tile_t *)calloc(1, sizeof(tile_t));
-  te->wt = (tile_t *)calloc(1, sizeof(tile_t));
-  size_t cols = (size_t)E->d.ms + 64;
-  te->ctxbuf[0] = (uint8_t *)calloc(cols * 6, 1);
+  te->wt = new_tile(E, ti);
   te->ctxbuf[1] = (uint8_t *)calloc(cols * 6, 1);
+  if (!te->wt || !te->ctxbuf[1])
+    return PD_ERR_NOMEM;
   te->wt->apal = (uint16_t (*)[2][8])calloc(cols, sizeof(*te->wt->apal));
+  return te->wt->apal ? PD_OK : PD_ERR_NOMEM;
+}
+
+static int alloc_search(aenc_t *E, tenc_t *te, int ti) {
+  size_t cols = (size_t)E->d.ms + 64, total = 0;
+  for (int dd = 0; dd < 5; dd++)
+    total += (((size_t)15 << (2 * dd)) + 3) * st_size(4096 >> (2 * dd));
+  te->t = new_tile(E, ti);
+  te->ctxbuf[0] = (uint8_t *)calloc(cols * 6, 1);
   te->rcy = (int16_t *)malloc((size_t)NCAND * 4096 * sizeof(int16_t));
   te->rcu = (int16_t *)malloc((size_t)16 * 8192 * sizeof(int16_t));
-  if (!te->t || !te->wt || !te->ctxbuf[0] || !te->ctxbuf[1] || !te->rcy ||
-      !te->rcu || !te->wt->apal)
+  te->stmem = (uint8_t *)calloc(total, 1);
+  if (!te->t || !te->ctxbuf[0] || !te->rcy || !te->rcu || !te->stmem)
     return PD_ERR_NOMEM;
-  int tr = ti / f->tcols, tc = ti % f->tcols;
-  tile_t *ts[2] = {te->t, te->wt};
-  for (int k = 0; k < 2; k++) {
-    ts[k]->d = &E->d;
-    ts[k]->r0 = f->rstart[tr];
-    ts[k]->r1 = f->rstart[tr + 1];
-    ts[k]->c0 = f->cstart[tc];
-    ts[k]->c1 = f->cstart[tc + 1];
-    ts[k]->cur_q = f->base_q;
-  }
+  uint8_t *mem = te->stmem;
   for (int dd = 0; dd < 5; dd++) {
-    int nn = 1 << (2 * dd), side = 64 >> dd;
-    int area = side * side;
+    int nn = 1 << (2 * dd), area = 4096 >> (2 * dd);
     te->nodes[dd] = (node_t *)calloc((size_t)nn, sizeof(node_t));
     if (!te->nodes[dd])
       return PD_ERR_NOMEM;
     for (int i = 0; i < nn; i++)
       for (int p = 0; p < 3; p++) {
-        if (!(te->nodes[dd][i].st[p] = new_st(area)))
-          return PD_ERR_NOMEM;
+        te->nodes[dd][i].st[p] = new_st(&mem, area);
         for (int k = 0; k < 4; k++)
-          if (!(te->nodes[dd][i].hvst[k >> 1][k & 1][p] = new_st(area)))
-            return PD_ERR_NOMEM;
+          te->nodes[dd][i].hvst[k >> 1][k & 1][p] = new_st(&mem, area);
       }
     for (int p = 0; p < 3; p++)
-      if (!(te->scr[dd][p] = new_st(area)))
-        return PD_ERR_NOMEM;
+      te->scr[dd][p] = new_st(&mem, area);
     for (int k = 0; k < 2; k++) {
       snap_t *s = (snap_t *)calloc(1, sizeof(snap_t));
       if (!s)
@@ -4546,6 +4525,36 @@ static int alloc_te(aenc_t *E, tenc_t *te, int ti) {
     }
   }
   return PD_OK;
+}
+
+static void search_tile(void *ctx, int i) {
+  aenc_t *E = (aenc_t *)ctx;
+  tenc_t *te = &E->te[i];
+  if ((te->err = alloc_search(E, te, i))) {
+    free_search(te);
+    return;
+  }
+  tile_t *t = te->t, *w = te->wt;
+  tile_reset(te, t, te->ctxbuf[0]);
+  tile_reset(te, w, te->ctxbuf[1]);
+  for (int r = t->r0; r < t->r1 && !te->err; r += 16) {
+    memset(t->llvl, 0, sizeof(t->llvl));
+    memset(t->ldc, 0, sizeof(t->ldc));
+    memset(w->llvl, 0, sizeof(w->llvl));
+    memset(w->ldc, 0, sizeof(w->ldc));
+    for (int c = t->c0; c < t->c1 && !te->err; c += 16) {
+      fill_costs(&te->k, &w->cdf);
+      sb_bdec(t, r, c);
+      search_part(te, 0, 0, 0, r, c, BLOCK_64X64);
+      size_t start = te->log.n / 4;
+      log_tree(te, 0, 0, 0, r, c, BLOCK_64X64);
+      te->lpos = start;
+      te->ec = NULL;
+      te->cdef_done = 0;
+      w_part(te, r, c, BLOCK_64X64);
+    }
+  }
+  free_search(te);
 }
 
 static void write_task(void *ctx, int i) {
