@@ -1350,7 +1350,7 @@ typedef struct {
 
 static txnet_t g_net[2][7]; /* [dct, adst][log2 n] */
 
-static float cosf128(int a) {
+static float cos_fx128(int a) {
   a &= 255;
   int v = a <= 64    ? Cos128_Lookup[a]
           : a <= 128 ? -Cos128_Lookup[128 - a]
@@ -1367,8 +1367,8 @@ static void rb_(int a, int b, int ang, int flip) {
   o->a = (uint8_t)a;
   o->b = (uint8_t)b;
   o->flip = (uint8_t)flip;
-  o->c = cosf128(ang);
-  o->s = cosf128(ang - 64);
+  o->c = cos_fx128(ang);
+  o->s = cos_fx128(ang - 64);
 }
 
 static void rh_(int a, int b, int flip) {
