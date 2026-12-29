@@ -32,19 +32,32 @@
       "types": "./js/index.d.ts",
       "import": "./js/index.mjs",
       "require": "./js/index.js"
+    },
+    "./sharp": {
+      "import": {
+        "types": "./js/sharp.d.mts",
+        "default": "./js/sharp.mjs"
+      },
+      "require": {
+        "types": "./js/sharp.d.ts",
+        "default": "./js/sharp.js"
+      }
     }
   },
   "bin": {
-    "pied": "build/pied"
+    "pied": "js/cli.js"
   },
   "files": [
     "src",
     "js",
+    "prebuilds",
+    "scripts/install.sh",
     "Makefile"
   ],
   "scripts": {
-    "install": "make",
+    "install": "sh scripts/install.sh",
     "build": "make",
+    "prebuild": "sh scripts/prebuild.sh",
     "test": "make test"
   },
   "engines": {
