@@ -213,7 +213,7 @@ int jx_vd_hfglobal(jx_vd *v, jx_br *br, const jx_tree *gt, const jx_code *gc);
 int jx_vd_set_lf(jx_vd *v, const float *p, uint32_t w, uint32_t h);
 int jx_vd_group(jx_vd *v, jx_br *br, uint32_t pass, uint32_t g);
 /* writes 3 planes of cw * ch, before filters and color conversion */
-int jx_vd_finish(jx_vd *v, float *const *planes);
+void jx_vd_finish(const jx_vd *v, float *const *planes, int threads);
 /* gaborish and EPF on 3 planes; vd is NULL for modular frames */
 int jx_filters(const jx_vd *v, const jx_frame *f, float *const *planes,
                int threads);

@@ -614,12 +614,14 @@ static const uint8_t special_dist[120] = {
     0x00, 0x74, 0x7c, 0x41, 0x4f, 0x10, 0x20, 0x62, 0x6e, 0x30, 0x73, 0x7d,
     0x51, 0x5f, 0x40, 0x72, 0x7e, 0x61, 0x6f, 0x50, 0x71, 0x7f, 0x60, 0x70};
 
+PD_INLINE uint32_t dec_plain(jx_dec *d, jx_br *br, uint32_t ctx) {
+  uint32_t cl = d->c->map[ctx];
+  return hybrid(d, br, &d->c->cfg[cl], dec_sym(d, br, cl));
+}
+
 uint32_t jx_dec_uint(jx_dec *d, jx_br *br, uint32_t ctx) {
   const jx_code *c = d->c;
-  if (!c->lz) {
-    uint32_t cl = c->map[ctx];
-    return hybrid(d, br, &c->cfg[cl], dec_sym(d, br, cl));
-  }
+  if (!c->lz) return dec_plain(d, br, ctx);
   if (d->ncopy) {
     uint32_t r = d->win[d->copy_pos++ & 0xFFFFF];
     d->ncopy--;
@@ -976,7 +978,7 @@ typedef struct {
   const jx_wph *h;
   uint32_t w;
   int64_t pr[4], pred;
-  uint32_t *er[4];
+  uint32_t (*er)[4];
   int32_t *e;
   uint32_t div[64];
 } wp_state;
@@ -986,24 +988,23 @@ static int wp_init(wp_state *s, const jx_wph *h, uint32_t w) {
   s->w = w;
   size_t n = ((size_t)w + 2) * 2;
   s->e = (int32_t *)calloc(n, sizeof(int32_t));
-  uint32_t *b = (uint32_t *)calloc(n * 4, sizeof(uint32_t));
-  if (!s->e || !b) {
+  s->er = (uint32_t(*)[4])calloc(n, sizeof(*s->er));
+  if (!s->e || !s->er) {
     free(s->e);
-    free(b);
+    free(s->er);
     s->e = NULL;
-    s->er[0] = NULL;
+    s->er = NULL;
     return PD_ERR_NOMEM;
   }
-  for (int i = 0; i < 4; i++) s->er[i] = b + n * (size_t)i;
   for (int i = 0; i < 64; i++) s->div[i] = (1u << 24) / (uint32_t)(i + 1);
   return PD_OK;
 }
 
 static void wp_free(wp_state *s) {
   free(s->e);
-  free(s->er[0]);
+  free(s->er);
   s->e = NULL;
-  s->er[0] = NULL;
+  s->er = NULL;
 }
 
 PD_INLINE int64_t iabs64(int64_t v) { return v < 0 ? -v : v; }
@@ -1016,10 +1017,10 @@ PD_INLINE int64_t wp_predict(wp_state *s, uint32_t x, uint32_t y, int64_t N,
   size_t pn = prev + x;
   size_t pne = x + 1 < s->w ? pn + 1 : pn, pnw = x > 0 ? pn - 1 : pn;
   uint32_t wt[4];
+  const uint32_t *e0 = s->er[pn], *e1 = s->er[pne], *e2 = s->er[pnw];
   for (int i = 0; i < 4; i++) {
-    uint32_t v = s->er[i][pn] + s->er[i][pne] + s->er[i][pnw];
-    int sh = (63 - __builtin_clzll((uint64_t)v + 1)) - 5;
-    if (sh < 0) sh = 0;
+    uint32_t v = e0[i] + e1[i] + e2[i];
+    int sh = 58 - __builtin_clzll(((uint64_t)v + 1) | 32);
     wt[i] = 4 + ((h->w[i] * s->div[v >> sh]) >> sh);
   }
   N *= 8;
@@ -1070,8 +1071,8 @@ PD_INLINE void wp_update(wp_state *s, uint32_t x, uint32_t y, int64_t val) {
   s->e[cur + x] = (int32_t)(s->pred - val);
   for (int i = 0; i < 4; i++) {
     uint32_t e = (uint32_t)((iabs64(s->pr[i] - val) + 3) >> 3);
-    s->er[i][cur + x] = e;
-    s->er[i][prev + x + 1] += e;
+    s->er[cur + x][i] = e;
+    s->er[prev + x + 1][i] += e;
   }
 }
 
@@ -1088,6 +1089,16 @@ typedef struct {
 PD_INLINE void get_nbrs(nbrs *n, const int32_t *row, const int32_t *up,
                         const int32_t *up2, uint32_t x, uint32_t y,
                         uint32_t w) {
+  if (y > 1 && x > 1 && x + 2 < w) {
+    n->W = row[x - 1];
+    n->N = up[x];
+    n->NW = up[x - 1];
+    n->NE = up[x + 1];
+    n->WW = row[x - 2];
+    n->NN = up2[x];
+    n->NEE = up[x + 2];
+    return;
+  }
   n->W = x ? row[x - 1] : (y ? up[x] : 0);
   n->N = y ? up[x] : n->W;
   n->NW = (x && y) ? up[x - 1] : n->W;
@@ -1120,6 +1131,58 @@ PD_INLINE int64_t predict(int p, const nbrs *n, int64_t wp) {
             8) /
            16;
   }
+}
+
+/* context lookup for trees that test one property with small thresholds */
+enum { LUT_MIN = -512, LUT_MAX = 511 };
+
+/* fills leaf[v - LUT_MIN]; 0 if the subtree is not a single-property tree */
+static int leaf_lut(const jx_tree *t, uint32_t root, int prop,
+                    uint32_t *leaf) {
+  uint32_t stack[64], sp = 0;
+  stack[sp++] = root;
+  while (sp) {
+    const jx_node *n = &t->n[stack[--sp]];
+    if (n->prop < 0) continue;
+    if (n->prop != prop || n->val < LUT_MIN || n->val >= LUT_MAX) return 0;
+    if (sp + 2 > 64) return 0;
+    stack[sp++] = n->a;
+    stack[sp++] = n->b;
+  }
+  for (int v = LUT_MIN; v <= LUT_MAX; v++) {
+    uint32_t k = root;
+    while (t->n[k].prop >= 0) k = v > t->n[k].val ? t->n[k].a : t->n[k].b;
+    leaf[v - LUT_MIN] = k;
+  }
+  return 1;
+}
+
+/* rows of a channel whose tree tests only property 9 or 15; ws may be NULL */
+PD_INLINE int lut_rows(jx_br *br, jx_dec *d, const jx_tree *t,
+                       const uint32_t *leaf, wp_state *ws, int prop,
+                       int32_t *px, uint32_t w, uint32_t h) {
+  int lz = d->c->lz;
+  for (uint32_t y = 0; y < h; y++) {
+    int32_t *row = px + (size_t)y * w;
+    const int32_t *up = y ? row - w : row, *up2 = y > 1 ? up - w : up;
+    if (jx_br_bad(br)) return PD_ERR_CORRUPT;
+    for (uint32_t x = 0; x < w; x++) {
+      nbrs nb;
+      get_nbrs(&nb, row, up, up2, x, y, w);
+      int32_t me = 0;
+      int64_t wpv = 0;
+      if (ws)
+        wpv = wp_predict(ws, x, y, nb.N, nb.W, nb.NE, nb.NW, nb.NN, &me);
+      int32_t v = prop == 15 ? me : (int32_t)(nb.W + nb.N - nb.NW);
+      v = v < LUT_MIN ? LUT_MIN : v > LUT_MAX ? LUT_MAX : v;
+      const jx_node *n = &t->n[leaf[v - LUT_MIN]];
+      uint32_t u = lz ? jx_dec_uint(d, br, n->a) : dec_plain(d, br, n->a);
+      int64_t g = predict((int)n->b, &nb, wpv);
+      row[x] = (int32_t)((int64_t)jx_unpack_signed(u) * n->mul + n->off + g);
+      if (ws) wp_update(ws, x, y, row[x]);
+    }
+  }
+  return d->err ? PD_ERR_CORRUPT : PD_OK;
 }
 
 static int decode_channel(jx_br *br, jx_dec *d, const jx_tree *t,
@@ -1177,11 +1240,23 @@ static int decode_channel(jx_br *br, jx_dec *d, const jx_tree *t,
           get_nbrs(&nb, row, up, up2, x, y, w);
           g = predict(p, &nb, 0);
         }
-        int64_t v = jx_unpack_signed(jx_dec_uint(d, br, ctx));
+        int64_t v = jx_unpack_signed(dec_plain(d, br, ctx));
         row[x] = (int32_t)(v * mul + off + g);
       }
     }
     return d->err ? PD_ERR_CORRUPT : PD_OK;
+  }
+  if (maxp == 9 || maxp == 15) {
+    uint32_t leaf[LUT_MAX - LUT_MIN + 1];
+    if (leaf_lut(t, root, maxp, leaf)) {
+      if (!use_wp) return lut_rows(br, d, t, leaf, NULL, maxp, px, w, h);
+      wp_state ws = {0};
+      if (wp_init(&ws, &m->wp, w)) return PD_ERR_NOMEM;
+      int err = maxp == 15 ? lut_rows(br, d, t, leaf, &ws, 15, px, w, h)
+                           : lut_rows(br, d, t, leaf, &ws, 9, px, w, h);
+      wp_free(&ws);
+      return err;
+    }
   }
   uint32_t nref = maxp >= 16 ? (uint32_t)(maxp - 16) / 4 + 1 : 0;
   uint32_t refs[256], nr = 0;
@@ -1194,7 +1269,7 @@ static int decode_channel(jx_br *br, jx_dec *d, const jx_tree *t,
   memset(props, 0, sizeof(props));
   props[0] = (int32_t)ci;
   props[1] = (int32_t)sid;
-  wp_state ws;
+  wp_state ws = {0};
   if (use_wp && wp_init(&ws, &m->wp, w)) return PD_ERR_NOMEM;
   int err = PD_OK;
   for (uint32_t y = 0; y < h && !err; y++) {
@@ -1409,7 +1484,7 @@ static int inv_palette(jx_mimg *m, const jx_xf *x) {
     if ((err = ch_alloc(&outs[c]))) break;
     if (!idx.p) continue;
     int32_t *o = outs[c].p;
-    wp_state ws;
+    wp_state ws = {0};
     int use_wp = x->ndelta && x->pred == 6;
     if (use_wp && (err = wp_init(&ws, &m->wp, w))) break;
     for (uint32_t y = 0; y < h; y++) {
@@ -2456,7 +2531,7 @@ static int frame_planes(fstate *s, float **out) {
       goto out;
   }
   if (!f->modular) {
-    err = jx_vd_finish(s->vd, p);
+    jx_vd_finish(s->vd, p, x->threads);
   } else if (x->m.xyb) {
     for (int c = 0; c < 3; c++)
       if (!gm->ch[c].p || gm->ch[c].w != w || gm->ch[c].h != h) {
@@ -2778,6 +2853,16 @@ static int alpha_index(const jx_meta *m) {
   return -1;
 }
 
+/* the frame replaces every pixel of every channel */
+static int is_whole(const jx_ctx *x, const jx_frame *f) {
+  if (f->bl.mode || f->x0 || f->y0 || f->w != x->m.xsize ||
+      f->h != x->m.ysize)
+    return 0;
+  for (uint32_t i = 0; i < x->m.nec; i++)
+    if (f->ecbl[i].mode) return 0;
+  return 1;
+}
+
 /* canvas = blend(ref[source], frame), channel by channel */
 static int blend_frame(jx_ctx *x, const jx_frame *f, const float *fp,
                        float *canvas, const jx_plane_set *refs) {
@@ -2836,49 +2921,66 @@ static int blend_frame(jx_ctx *x, const jx_frame *f, const float *fp,
   return PD_OK;
 }
 
-static int to_image(const jx_ctx *x, const float *cv, pd_image *out) {
-  const jx_meta *m = &x->m;
-  uint32_t W = m->xsize, H = m->ysize;
-  int ai = alpha_index(m);
-  uint32_t ch = x->ncolor + (ai >= 0);
-  uint32_t depth = m->bits > 8 || m->exp_bits ? 16 : 8;
-  int o = m->orientation;
-  uint32_t ow = o > 4 ? H : W, oh = o > 4 ? W : H;
-  int err = pd_image_alloc(out, ow, oh, ch, depth);
-  if (err) return err;
-  size_t cn = (size_t)W * H;
+typedef struct {
+  const jx_meta *m;
   const float *src[4];
-  for (uint32_t c = 0; c < x->ncolor; c++) src[c] = cv + cn * c;
-  if (ai >= 0) src[x->ncolor] = cv + cn * (x->ncolor + (uint32_t)ai);
-  float mx = depth == 8 ? 255.0f : 65535.0f;
-  for (uint32_t y = 0; y < H; y++) {
-    for (uint32_t xx = 0; xx < W; xx++) {
-      uint32_t tx = xx, ty = y;
-      switch (o) {
-      case 2: tx = W - 1 - xx; break;
-      case 3: tx = W - 1 - xx, ty = H - 1 - y; break;
-      case 4: ty = H - 1 - y; break;
-      case 5: tx = y, ty = xx; break;
-      case 6: tx = H - 1 - y, ty = xx; break;
-      case 7: tx = H - 1 - y, ty = W - 1 - xx; break;
-      case 8: tx = y, ty = W - 1 - xx; break;
-      }
-      size_t si = (size_t)y * W + xx, di = ((size_t)ty * ow + tx) * ch;
-      for (uint32_t c = 0; c < ch; c++) {
-        float v = src[c][si] * mx + 0.5f;
-        v = v < 0 ? 0 : v > mx ? mx : v;
-        uint32_t q = (uint32_t)v;
-        if (depth == 8) {
-          out->pixels[di + c] = (uint8_t)q;
+  uint32_t ch;
+  pd_image *out;
+} img_ctx;
+
+enum { IMG_BAND = 32 };
+
+static void image_task(void *ctx, int i) {
+  const img_ctx *t = (const img_ctx *)ctx;
+  uint32_t W = t->m->xsize, H = t->m->ysize, ch = t->ch, ow = t->out->width;
+  uint32_t y1 = (uint32_t)(i + 1) * IMG_BAND;
+  int o = t->m->orientation, d8 = t->out->depth == 8;
+  float mx = d8 ? 255.0f : 65535.0f;
+  uint8_t *px = t->out->pixels;
+  for (uint32_t y = (uint32_t)i * IMG_BAND; y < H && y < y1; y++) {
+    int64_t tx = o == 2 || o == 3 ? W - 1 : 0;
+    int64_t ty = o == 3 || o == 4 ? H - 1 - y : y;
+    int64_t step = o == 2 || o == 3 ? -1 : 1;
+    if (o > 4) {
+      tx = o == 6 || o == 7 ? H - 1 - y : y;
+      ty = o == 7 || o == 8 ? W - 1 : 0;
+      step = o == 7 || o == 8 ? -(int64_t)ow : (int64_t)ow;
+    }
+    int64_t at = (ty * ow + tx) * ch;
+    step *= ch;
+    for (uint32_t c = 0; c < ch; c++) {
+      const float *s = t->src[c] + (size_t)y * W;
+      uint8_t *d1 = px + (d8 ? at + c : 0);
+      for (uint32_t x = 0; x < W; x++) {
+        float v = s[x] * mx + 0.5f;
+        v = v > 0 ? v : 0;
+        uint32_t q = (uint32_t)(v < mx ? v : mx);
+        if (d8) {
+          d1[(int64_t)x * step] = (uint8_t)q;
         } else {
-          uint16_t s = (uint16_t)q;
-          memcpy(out->pixels + (di + c) * 2, &s, 2);
+          uint16_t u = (uint16_t)q;
+          memcpy(px + (at + c + (int64_t)x * step) * 2, &u, 2);
         }
       }
     }
   }
-  if (m->icc_len)
-    return pd_image_set_icc(out, m->icc, m->icc_len);
+}
+
+static int to_image(const jx_ctx *x, const float *cv, pd_image *out) {
+  const jx_meta *m = &x->m;
+  uint32_t W = m->xsize, H = m->ysize;
+  int ai = alpha_index(m), o = m->orientation;
+  uint32_t ch = x->ncolor + (ai >= 0);
+  int err = pd_image_alloc(out, o > 4 ? H : W, o > 4 ? W : H, ch,
+                           m->bits > 8 || m->exp_bits ? 16 : 8);
+  if (err) return err;
+  size_t cn = (size_t)W * H;
+  img_ctx t = {m, {NULL}, ch, out};
+  for (uint32_t c = 0; c < x->ncolor; c++) t.src[c] = cv + cn * c;
+  if (ai >= 0) t.src[x->ncolor] = cv + cn * (x->ncolor + (uint32_t)ai);
+  pd_parallel_for((int)((H + IMG_BAND - 1) / IMG_BAND), x->threads, image_task,
+                  &t);
+  if (m->icc_len) return pd_image_set_icc(out, m->icc, m->icc_len);
   return PD_OK;
 }
 
@@ -2949,11 +3051,6 @@ int pd_jxl_decode(const uint8_t *d, size_t n, pd_image *out) {
       (err = skip_frame(&x, cs, cn, &pos, x.m.prev_w, x.m.prev_h)))
     goto out;
   size_t csz = (size_t)x.m.xsize * x.m.ysize * x.nplanes;
-  canvas = (float *)malloc(csz * sizeof(float));
-  if (!canvas) {
-    err = PD_ERR_NOMEM;
-    goto out;
-  }
   for (int nf = 0;; nf++) {
     if (pos >= cn || nf > 100000) {
       err = PD_ERR_CORRUPT;
@@ -2970,9 +3067,20 @@ int pd_jxl_decode(const uint8_t *d, size_t n, pd_image *out) {
       fp = NULL;
       continue;
     }
-    if ((err = blend_frame(&x, &f, fp, canvas, refs))) break;
-    free(fp);
-    fp = NULL;
+    if (is_whole(&x, &f)) {
+      free(canvas);
+      canvas = fp;
+      fp = NULL;
+    } else {
+      if (!canvas) canvas = (float *)malloc(csz * sizeof(float));
+      if (!canvas) {
+        err = PD_ERR_NOMEM;
+        break;
+      }
+      if ((err = blend_frame(&x, &f, fp, canvas, refs))) break;
+      free(fp);
+      fp = NULL;
+    }
     if (!f.is_last && !f.save_before_ct && (!f.duration || f.save_ref)) {
       free(x.raw[f.save_ref].p);
       x.raw[f.save_ref].p = NULL;
