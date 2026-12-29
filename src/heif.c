@@ -1127,3 +1127,45 @@ int pd_heif_decode(const uint8_t *d, size_t n, pd_image *out) {
   if (e) pd_image_free(out);
   return e;
 }
+
+int pd_heif_probe(const uint8_t *d, size_t n, pd_info *info) {
+  heif_t h;
+  int e = heif_parse(&h, d, n);
+  item_t *it = e ? NULL : find_item(&h, h.primary);
+  layout_t L;
+  if (!e && !it) e = PD_ERR_CORRUPT;
+  if (!e) e = item_layout(&h, it, &L);
+  if (!e && (!L.w || !L.h)) e = PD_ERR_UNSUPPORTED;
+  if (!e) {
+    info->has_alpha = find_alpha(&h, it->id) != NULL;
+    info->channels = (L.fmt ? 3u : 1u) + (uint32_t)info->has_alpha;
+    info->depth = L.depth > 8 ? 16 : 8;
+    uint32_t w = L.w, hh = L.h;
+    for (size_t i = 0; i < it->nas; i++) {
+      uint16_t pi = h.as[it->as0 + i].prop;
+      if (pi == 0 || pi > h.nprops) continue;
+      const prop_t *p = &h.props[pi - 1];
+      if (p->type == FCC('c', 'o', 'l', 'r') && p->n >= 4) {
+        uint32_t ct = pd_rd_be32(p->p);
+        if (ct == FCC('p', 'r', 'o', 'f') || ct == FCC('r', 'I', 'C', 'C'))
+          info->has_icc = 1;
+      }
+      if (p->type == FCC('i', 'r', 'o', 't') && p->n && (p->p[0] & 1)) {
+        uint32_t t = w;
+        w = hh;
+        hh = t;
+      }
+      if (p->type == FCC('c', 'l', 'a', 'p') && p->n >= 32) {
+        double wd = pd_rd_be32(p->p + 4), hd = pd_rd_be32(p->p + 12);
+        double wr = wd > 0 ? floor(pd_rd_be32(p->p) / wd + 0.5) : 0;
+        double hr = hd > 0 ? floor(pd_rd_be32(p->p + 8) / hd + 0.5) : 0;
+        if (wr >= 1 && wr <= w) w = (uint32_t)wr;
+        if (hr >= 1 && hr <= hh) hh = (uint32_t)hr;
+      }
+    }
+    info->width = w;
+    info->height = hh;
+  }
+  heif_free(&h);
+  return e;
+}
