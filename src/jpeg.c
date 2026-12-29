@@ -92,7 +92,21 @@ static void jf_free(jframe *f) {
   }
 }
 
-static int jf_setup(jframe *f) {
+/* rows > 0 allocates only that many MCU rows of coefficients */
+static int jf_alloc(jframe *f, int rows) {
+  for (int i = 0; i < f->nc; i++) {
+    jcomp *c = &f->c[i];
+    size_t nb = (size_t)c->bw * (size_t)(rows ? rows * c->v : c->bh);
+    c->coef = (int16_t *)calloc(nb * 64, sizeof(int16_t));
+    if (!c->coef) {
+      jf_free(f);
+      return PD_ERR_NOMEM;
+    }
+  }
+  return PD_OK;
+}
+
+static void jf_layout(jframe *f) {
   f->hmax = f->vmax = 1;
   for (int i = 0; i < f->nc; i++) {
     if (f->c[i].h > f->hmax) f->hmax = f->c[i].h;
@@ -108,14 +122,12 @@ static int jf_setup(jframe *f) {
     c->bhr = (c->ch + 7) / 8;
     c->bw = f->mcux * c->h;
     c->bh = f->mcuy * c->v;
-    size_t nb = (size_t)c->bw * (size_t)c->bh;
-    c->coef = (int16_t *)calloc(nb * 64, sizeof(int16_t));
-    if (!c->coef) {
-      jf_free(f);
-      return PD_ERR_NOMEM;
-    }
   }
-  return PD_OK;
+}
+
+static int jf_setup(jframe *f) {
+  jf_layout(f);
+  return jf_alloc(f, 0);
 }
 
 PD_INLINE int16_t *jblk(const jcomp *c, int bx, int by) {
@@ -284,7 +296,46 @@ typedef struct {
   pd_buf seg;
   jbr br;
   int eobrun;
+  /* one-scan files go straight to samples, a band of MCU rows at a time */
+  int stream, row0, bs;
+  uint8_t *pl[4];
+  size_t ps[4];
 } jdec;
+
+enum { STREAM_ROWS = 32 };
+
+static int planes_alloc(jdec *J) {
+  jframe *f = &J->f;
+  for (int c = 0; c < f->nc; c++) {
+    J->ps[c] = (size_t)(f->c[c].bwr * J->bs);
+    size_t n = J->ps[c] * (size_t)(f->c[c].bhr * J->bs);
+    J->pl[c] = (uint8_t *)malloc(n);
+    if (!J->pl[c]) return PD_ERR_NOMEM;
+    memset(J->pl[c], 128, n);
+  }
+  return PD_OK;
+}
+
+static void idct_row(const jdec *J, int c, int by, int src_row);
+
+static void band_idct(void *ctx, int t) {
+  const jdec *J = (const jdec *)ctx;
+  int c = 0;
+  while (t >= STREAM_ROWS * J->f.c[c].v) t -= STREAM_ROWS * J->f.c[c++].v;
+  int by = J->row0 * J->f.c[c].v + t;
+  if (by < J->f.c[c].bhr) idct_row(J, c, by, t);
+}
+
+static void stream_flush(jdec *J, int next) {
+  int n = 0;
+  jframe *f = &J->f;
+  for (int c = 0; c < f->nc; c++) n += STREAM_ROWS * f->c[c].v;
+  pd_parallel_for(n, 0, band_idct, J);
+  for (int c = 0; c < f->nc; c++)
+    memset(f->c[c].coef, 0, (size_t)f->c[c].bw * STREAM_ROWS *
+                                (size_t)f->c[c].v * 64 * sizeof(int16_t));
+  J->row0 = next;
+}
 
 static int dec_block_seq(jbr *b, int16_t *blk, const jhuff *dc,
                          const jhuff *ac, int *pred) {
@@ -453,6 +504,7 @@ static int dec_scan(jdec *J, int ns, int *ci, int ss, int se, int ah,
   }
   int left = J->ri;
   for (int y = 0; y < my; y++) {
+    if (y - J->row0 == STREAM_ROWS && J->stream) stream_flush(J, y);
     for (int x = 0; x < mx; x++) {
       if (J->ri) {
         if (!left) {
@@ -470,7 +522,7 @@ static int dec_scan(jdec *J, int ns, int *ci, int ss, int se, int ah,
           for (int h = 0; h < nh; h++) {
             int bx = ns == 1 ? x : x * c->h + h;
             int by = ns == 1 ? y : y * c->v + v;
-            int16_t *blk = jblk(c, bx, by);
+            int16_t *blk = jblk(c, bx, by - J->row0 * c->v);
             int r;
             switch (mode) {
             case M_SEQ:
@@ -544,7 +596,9 @@ static int dec_sof(jdec *J, const uint8_t *p, size_t len, int m) {
       if (f->c[j].id == c->id) return PD_ERR_CORRUPT;
   }
   J->prog = m == 0xC2;
-  int err = jf_setup(f);
+  jf_layout(f);
+  if (J->prog) J->stream = 0;
+  int err = J->stream ? PD_OK : jf_alloc(f, 0);
   if (err) return err;
   J->sof = 1;
   return PD_OK;
@@ -633,8 +687,17 @@ static int dec_sos(jdec *J, const uint8_t *p, size_t len) {
       c->qlatched = 1;
     }
   }
+  if (J->stream && J->scans) return PD_ERR_CORRUPT;
+  if (J->stream) {
+    J->stream = ns == f->nc && (ns > 1 || f->c[0].v == 1);
+    int err = jf_alloc(f, J->stream ? STREAM_ROWS : 0);
+    if (!err && J->stream) err = planes_alloc(J);
+    if (err) return err;
+  }
   J->scans++;
-  return dec_scan(J, ns, ci, ss, se, ah, al);
+  int err = dec_scan(J, ns, ci, ss, se, ah, al);
+  if (!err && J->stream) stream_flush(J, 0);
+  return err;
 }
 
 static void dec_app(jdec *J, int m, const uint8_t *p, size_t len) {
@@ -664,7 +727,10 @@ static int dec_run(jdec *J) {
     size_t pos = J->pos;
     while (pos < n && d[pos] != 0xFF) pos++;
     while (pos < n && d[pos] == 0xFF) pos++;
-    if (pos >= n) break;
+    if (pos >= n) {
+      J->warn |= J->prog;
+      break;
+    }
     int m = d[pos++];
     J->pos = pos;
     if (m == 0 || m == 0x01 || (m >= 0xD0 && m <= 0xD8)) continue;
@@ -729,6 +795,7 @@ static int dec_run(jdec *J) {
 
 static void dec_free(jdec *J) {
   jf_free(&J->f);
+  for (int c = 0; c < 4; c++) free(J->pl[c]);
   pd_buf_free(&J->seg);
 }
 
@@ -855,23 +922,57 @@ enum { CS_GRAY, CS_YCC, CS_RGB, CS_CMYK, CS_YCCK };
 
 typedef struct {
   const jframe *f;
-  uint8_t *pl[4];
-  size_t ps[4];
+  jdec *J;
   int toff[5];
   pd_image *img;
-  int cs, inv;
+  int cs, inv, raw;
   atomic_int err;
 } jout;
+
+/* cos((2x + 1) u pi / 2n) with the DC and size scaling folded in, Q12 */
+static const int32_t idct_small[3][16] = {
+    {512},
+    {512, 512, 512, -512},
+    {512, 669, 512, 277, 512, 277, -512, -669, 512, -277, -512, 669, 512, -669,
+     512, -277}};
+
+/* n x n block from the lowest n x n frequencies */
+static void idct_scaled(const int16_t *in, const uint16_t *q, uint8_t *out,
+                        size_t stride, int n) {
+  const int32_t *t = idct_small[n >> 1];
+  int64_t ws[16];
+  for (int v = 0; v < n; v++)
+    for (int x = 0; x < n; x++) {
+      int64_t a = 0;
+      for (int u = 0; u < n; u++)
+        a += (int64_t)in[v * 8 + u] * q[v * 8 + u] * t[x * n + u];
+      ws[v * n + x] = a;
+    }
+  for (int y = 0; y < n; y++)
+    for (int x = 0; x < n; x++) {
+      int64_t a = (int64_t)1 << 20;
+      for (int v = 0; v < n; v++) a += ws[v * n + x] * t[y * n + v];
+      out[(size_t)y * stride + (size_t)x] = j_clamp((a >> 21) + 128);
+    }
+}
+
+/* one row of blocks into the sample plane; src_row counts from coef */
+static void idct_row(const jdec *J, int c, int by, int src_row) {
+  const jcomp *cp = &J->f.c[c];
+  int n = J->bs;
+  uint8_t *row = J->pl[c] + (size_t)by * (size_t)n * J->ps[c];
+  for (int bx = 0; bx < cp->bwr; bx++) {
+    const int16_t *b = jblk(cp, bx, src_row);
+    if (n == 8) idct_islow(b, cp->q, row + bx * 8, J->ps[c]);
+    else idct_scaled(b, cp->q, row + bx * n, J->ps[c], n);
+  }
+}
 
 static void out_idct_task(void *ctx, int t) {
   jout *o = (jout *)ctx;
   int c = 0;
   while (t >= o->toff[c + 1]) c++;
-  int by = t - o->toff[c];
-  const jcomp *cp = &o->f->c[c];
-  uint8_t *row = o->pl[c] + (size_t)by * 8 * o->ps[c];
-  for (int bx = 0; bx < cp->bwr; bx++)
-    idct_islow(jblk(cp, bx, by), cp->q, row + bx * 8, o->ps[c]);
+  idct_row(o->J, c, t - o->toff[c], t - o->toff[c]);
 }
 
 static void up_h2_fancy(const uint8_t *r, int cw, uint8_t *dst) {
@@ -960,7 +1061,7 @@ static void out_color_task(void *ctx, int t) {
     uint8_t *row[4];
     for (int c = 0; c < nc; c++) {
       row[c] = buf + rowlen * c;
-      up_row(&f->c[c], o->pl[c], o->ps[c], f->hmax, f->vmax, W, y, row[c],
+      up_row(&f->c[c], o->J->pl[c], o->J->ps[c], f->hmax, f->vmax, W, y, row[c],
              tmp);
     }
     uint8_t *dst = o->img->pixels + (size_t)y * W * o->img->channels;
@@ -1001,6 +1102,14 @@ static void out_color_task(void *ctx, int t) {
           yy = 255 - yy;
           k = 255 - k;
         }
+        if (o->raw) {
+          uint8_t *p = dst + 4 * x;
+          p[0] = (uint8_t)cc;
+          p[1] = (uint8_t)m;
+          p[2] = (uint8_t)yy;
+          p[3] = (uint8_t)k;
+          continue;
+        }
         dst[3 * x] = (uint8_t)((cc * k + 127) / 255);
         dst[3 * x + 1] = (uint8_t)((m * k + 127) / 255);
         dst[3 * x + 2] = (uint8_t)((yy * k + 127) / 255);
@@ -1033,18 +1142,27 @@ static int dec_icc(const jdec *J, pd_image *img) {
 }
 
 int pd_jpeg_decode(const uint8_t *d, size_t n, pd_image *out) {
+  pd_jpeg_params p = {1, 0, 0, 0};
+  return pd_jpeg_decode_ex(d, n, &p, out);
+}
+
+int pd_jpeg_decode_ex(const uint8_t *d, size_t n, pd_jpeg_params *pr,
+                      pd_image *out) {
   if (!d || !out) return PD_ERR_ARG;
   memset(out, 0, sizeof(*out));
   jdec *J = (jdec *)calloc(1, sizeof(jdec));
   if (!J) return PD_ERR_NOMEM;
   J->d = d;
   J->n = n;
+  J->stream = 1;
+  J->bs = 8 / pr->scale;
   int err = dec_run(J);
   jframe *f = &J->f;
   jout o;
   memset(&o, 0, sizeof(o));
   if (err) goto done;
   o.f = f;
+  o.J = J;
   if (f->nc == 1) {
     o.cs = CS_GRAY;
   } else if (f->nc == 3) {
@@ -1065,29 +1183,34 @@ int pd_jpeg_decode(const uint8_t *d, size_t n, pd_image *out) {
   for (int c = 0; c < f->nc; c++) {
     jcomp *cp = &f->c[c];
     if (!cp->qlatched) memcpy(cp->q, J->qt[cp->tq], sizeof(cp->q));
+    o.toff[c + 1] = o.toff[c] + cp->bhr;
+  }
+  if (!J->stream) {
+    if ((err = planes_alloc(J))) goto done;
+    pd_parallel_for(o.toff[f->nc], 0, out_idct_task, &o);
+  }
+  jf_free(f);
+  pr->truncated = J->warn;
+  pr->cmyk = f->nc == 4;
+  o.raw = pr->raw_cmyk && pr->cmyk;
+  if (pr->scale > 1) {
+    int sc = pr->scale;
+    f->w = (f->w + sc - 1) / sc;
+    f->h = (f->h + sc - 1) / sc;
+    for (int c = 0; c < f->nc; c++) {
+      f->c[c].cw = (f->w * f->c[c].h + f->hmax - 1) / f->hmax;
+      f->c[c].ch = (f->h * f->c[c].v + f->vmax - 1) / f->vmax;
+    }
   }
   err = pd_image_alloc(out, (uint32_t)f->w, (uint32_t)f->h,
-                       o.cs == CS_GRAY ? 1 : 3, 8);
+                       o.cs == CS_GRAY ? 1 : o.raw ? 4 : 3, 8);
   if (err) goto done;
   o.img = out;
-  o.toff[0] = 0;
-  for (int c = 0; c < f->nc; c++) {
-    o.ps[c] = (size_t)f->c[c].bwr * 8;
-    o.pl[c] = (uint8_t *)malloc(o.ps[c] * (size_t)f->c[c].bhr * 8);
-    if (!o.pl[c]) {
-      err = PD_ERR_NOMEM;
-      goto done;
-    }
-    o.toff[c + 1] = o.toff[c] + f->c[c].bhr;
-  }
   atomic_init(&o.err, 0);
-  pd_parallel_for(o.toff[f->nc], 0, out_idct_task, &o);
-  jf_free(f);
   pd_parallel_for((f->h + OUT_BAND - 1) / OUT_BAND, 0, out_color_task, &o);
   err = atomic_load(&o.err);
   if (!err) err = dec_icc(J, out);
 done:
-  for (int c = 0; c < 4; c++) free(o.pl[c]);
   if (err) pd_image_free(out);
   dec_free(J);
   free(J);
