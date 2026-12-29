@@ -155,12 +155,8 @@ static int read_ans_dist(jx_br *br, int log_alpha, uint16_t *D) {
   memset(rep, 0, sizeof(rep));
   for (uint32_t i = 0; i < n; i++) {
     uint32_t pk = jx_peek(br, 7);
-    int s = -1;
-    for (int k = 0; k < 14; k++)
-      if ((pk & ((1u << lc_len[k]) - 1)) == lc_code[k]) {
-        s = k;
-        break;
-      }
+    int s = 0;
+    while (s < 13 && (pk & ((1u << lc_len[s]) - 1)) != lc_code[s]) s++;
     jx_skip(br, lc_len[s]);
     logc[i] = s;
     if (s == 13) {
@@ -596,7 +592,7 @@ PD_INLINE uint32_t hybrid(jx_dec *d, jx_br *br, const jx_hcfg *h,
   if (t < sp) return t;
   uint32_t ml = (uint32_t)h->msb + h->lsb;
   uint32_t nb = h->split - ml + ((t - sp) >> ml);
-  if (nb > 31 - h->msb - h->lsb) {
+  if (nb + h->msb + h->lsb > 31) {
     d->err = 1;
     return 0;
   }
@@ -1719,8 +1715,19 @@ static void default_upweights(jx_meta *m) {
       0.14111091f,  0.28896755f,  0.00278718f,  -0.01610267f, 0.56661550f,
       0.03777607f,  -0.01986694f, -0.03144731f, -0.01185068f, -0.00213539f};
   memcpy(m->up2, u2, sizeof(u2));
-  /* sentinel: default 4x and 8x weights are not built in */
-  m->up4[0] = m->up8[0] = -1e30f;
+  static const float u4[55] = {
+      -0.02419067f, -0.03491987f, -0.03693351f, -0.03094285f, -0.00529785f,
+      -0.01663432f, -0.03556863f, -0.03888905f, -0.03516850f, -0.00989469f,
+      0.23651958f,  0.33392945f,  -0.01073543f, -0.01313181f, -0.03556694f,
+      0.13048175f,  0.40103025f,  0.03951150f,  -0.02077584f, 0.46914198f,
+      -0.00209270f, -0.01484589f, -0.04064806f, 0.18942530f,  0.56279892f,
+      0.06674400f,  -0.02335494f, -0.03551682f, -0.00754830f, -0.02267919f,
+      -0.02363578f, 0.00315804f,  -0.03399098f, -0.01359519f, -0.00091653f,
+      -0.00335467f, -0.01163294f, -0.01610294f, -0.00974088f, -0.00191622f,
+      -0.01095446f, -0.03198464f, -0.04455121f, -0.02799790f, -0.00645912f,
+      0.06390599f,  0.22963888f,  0.00630981f,  -0.01897349f, 0.67537268f,
+      0.08483369f,  -0.02534994f, -0.02205197f, -0.01667999f, -0.00384443f};
+  memcpy(m->up4, u4, sizeof(u4));
 }
 
 static int read_meta(jx_br *br, jx_meta *m) {
@@ -1805,6 +1812,7 @@ static int read_meta(jx_br *br, jx_meta *m) {
       for (int i = 0; i < 15; i++) m->up2[i] = jx_f16(br, &fe);
     if (mask & 2)
       for (int i = 0; i < 55; i++) m->up4[i] = jx_f16(br, &fe);
+    m->has_up8 = mask >> 2 & 1;
     if (mask & 4)
       for (int i = 0; i < 210; i++) m->up8[i] = jx_f16(br, &fe);
   }
@@ -1848,7 +1856,8 @@ static int read_frame_header(jx_br *br, const jx_meta *m, jx_frame *f) {
   f->npass = 1;
   f->is_last = 1;
   f->gab = 1;
-  f->epf_iters = 1;
+  f->epf_iters = 2;
+  f->epf_mod_sigma = 1.0f;
   f->epf_sharp[0] = f->epf_chan[0] = f->epf_s0 = -1;
   f->w = m->xsize;
   f->h = m->ysize;
@@ -1944,6 +1953,7 @@ static int read_frame_header(jx_br *br, const jx_meta *m, jx_frame *f) {
   }
   if (fe || jx_br_bad(br)) return PD_ERR_CORRUPT;
   if (f->type == 1) f->ups = 1;
+  if (!m->xyb || f->modular) f->xqm = f->bqm = 2;
   if (!f->w || !f->h || f->w > PD_MAX_DIM || f->h > PD_MAX_DIM)
     return PD_ERR_LIMIT;
   uint32_t lfs = f->type == 1 ? 1u << (3 * f->lf_level) : 1;
@@ -1963,12 +1973,16 @@ static int read_frame_header(jx_br *br, const jx_meta *m, jx_frame *f) {
 /* ---- frames ---- */
 
 typedef struct {
+  float *p;
+  uint32_t w, h, np;
+} jx_plane_set;
+
+typedef struct {
   jx_meta m;
   uint32_t ncolor; /* 1 or 3 */
   uint32_t nplanes;
-  float *canvas;   /* nplanes planes of xsize * ysize */
-  float *ref[4];
-  int ref_ok[4];
+  jx_plane_set raw[4]; /* reference frames kept before color conversion */
+  jx_plane_set lf[4];
   int threads;
 } jx_ctx;
 
@@ -2053,6 +2067,9 @@ typedef struct {
   jx_vd *vd;
   float lfq[3];
   uint32_t pass;
+  struct patch *patches;
+  uint32_t npatch;
+  jx_blend *pblend; /* 1 + nec entries per patch */
   int err;
 } fstate;
 
@@ -2104,12 +2121,150 @@ static void group_task(void *ctx, int i) {
   if (err) s->err = err;
 }
 
+struct patch {
+  uint32_t ref, sx, sy, w, h;
+  int64_t x, y;
+};
+
+static int read_patches(fstate *s, jx_br *br) {
+  jx_ctx *x = s->x;
+  uint32_t nb = 1 + x->m.nec, cap = 0;
+  uint64_t area = (uint64_t)s->f->cw * s->f->ch, lim = 1024 + area / 4;
+  jx_code c;
+  jx_dec d;
+  memset(&d, 0, sizeof(d));
+  int err = jx_code_read(br, 10, &c, 0);
+  if (err) return err;
+  if ((err = jx_dec_init(&d, &c, br))) goto out;
+  uint32_t nref = jx_dec_uint(&d, br, 0);
+  if (nref > lim) err = PD_ERR_CORRUPT;
+  for (uint32_t r = 0; r < nref && !err; r++) {
+    struct patch t;
+    t.ref = jx_dec_uint(&d, br, 1);
+    t.sx = jx_dec_uint(&d, br, 3);
+    t.sy = jx_dec_uint(&d, br, 3);
+    t.w = jx_dec_uint(&d, br, 2) + 1;
+    t.h = jx_dec_uint(&d, br, 2) + 1;
+    uint32_t cnt = jx_dec_uint(&d, br, 7);
+    if (t.ref > 3 || cnt > lim || d.err || jx_br_bad(br)) {
+      err = PD_ERR_CORRUPT;
+      break;
+    }
+    const jx_plane_set *rp = &x->raw[t.ref];
+    if (!rp->p || !t.w || !t.h || (uint64_t)t.sx + t.w > rp->w ||
+        (uint64_t)t.sy + t.h > rp->h) {
+      err = PD_ERR_CORRUPT;
+      break;
+    }
+    for (uint32_t i = 0; i <= cnt && !err; i++) {
+      if (s->npatch == cap) {
+        if (cap > lim) {
+          err = PD_ERR_CORRUPT;
+          break;
+        }
+        cap = cap ? cap * 2 : 64;
+        void *np = realloc(s->patches, cap * sizeof(struct patch));
+        if (np) s->patches = (struct patch *)np;
+        void *nq = realloc(s->pblend, (size_t)cap * nb * sizeof(jx_blend));
+        if (nq) s->pblend = (jx_blend *)nq;
+        if (!np || !nq) {
+          err = PD_ERR_NOMEM;
+          break;
+        }
+      }
+      uint32_t px = jx_dec_uint(&d, br, i ? 6 : 4);
+      uint32_t py = jx_dec_uint(&d, br, i ? 6 : 4);
+      t.x = i ? t.x + jx_unpack_signed(px) : (int64_t)px;
+      t.y = i ? t.y + jx_unpack_signed(py) : (int64_t)py;
+      if (t.x < 0 || t.y < 0 || t.x + t.w > s->f->cw ||
+          t.y + t.h > s->f->ch)
+        err = PD_ERR_CORRUPT;
+      jx_blend *b = s->pblend + (size_t)s->npatch * nb;
+      for (uint32_t k = 0; k < nb && !err; k++) {
+        b[k] = (jx_blend){jx_dec_uint(&d, br, 5), 0, 0, 0};
+        if (b[k].mode > 7) err = PD_ERR_CORRUPT;
+        if (b[k].mode >= 4 && x->m.nec > 1)
+          b[k].alpha = jx_dec_uint(&d, br, 8);
+        if (b[k].mode >= 3) b[k].clamp = jx_dec_uint(&d, br, 9);
+        if (b[k].mode >= 4 && b[k].alpha >= x->m.nec) err = PD_ERR_CORRUPT;
+      }
+      if (d.err || jx_br_bad(br)) err = PD_ERR_CORRUPT;
+      if (!err) s->patches[s->npatch++] = t;
+    }
+  }
+  if (!err) err = jx_dec_end(&d);
+out:
+  jx_dec_free(&d);
+  jx_code_free(&c);
+  return err;
+}
+
+PD_INLINE float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+/* pl holds np planes of cw * ch, nc of them color; NULL planes are skipped */
+static int draw_patches(fstate *s, float **pl, uint32_t nc) {
+  jx_ctx *x = s->x;
+  uint32_t np = nc + x->m.nec, nb = 1 + x->m.nec, cw = s->f->cw;
+  float *bg = (float *)malloc(2 * np * sizeof(float));
+  if (!bg) return PD_ERR_NOMEM;
+  float *fg = bg + np;
+  for (uint32_t i = 0; i < s->npatch; i++) {
+    const struct patch *t = &s->patches[i];
+    const jx_blend *bl = s->pblend + (size_t)i * nb;
+    const jx_plane_set *r = &x->raw[t->ref];
+    if (r->np != np) {
+      free(bg);
+      return PD_ERR_CORRUPT;
+    }
+    size_t rn = (size_t)r->w * r->h;
+    for (uint32_t y = 0; y < t->h; y++)
+      for (uint32_t xx = 0; xx < t->w; xx++) {
+        size_t o = (size_t)(t->y + y) * cw + (size_t)t->x + xx;
+        size_t q = (size_t)(t->sy + y) * r->w + t->sx + xx;
+        for (uint32_t c = 0; c < np; c++) {
+          bg[c] = pl[c] ? pl[c][o] : 0;
+          fg[c] = r->p[rn * c + q];
+        }
+        for (uint32_t c = 0; c < np; c++) {
+          const jx_blend *b = &bl[c < nc ? 0 : c - nc + 1];
+          if (!pl[c] || !b->mode) continue;
+          float v = fg[c], u = bg[c];
+          if (b->mode == 1) u = v;
+          if (b->mode == 2) u += v;
+          if (b->mode == 3) u *= b->clamp ? clamp01(v) : v;
+          if (b->mode >= 4) {
+            /* odd modes swap which layer is on top */
+            uint32_t ai = nc + b->alpha;
+            int below = b->mode & 1, pre = x->m.ec[b->alpha].assoc != 0;
+            float top = below ? u : v, bot = below ? v : u;
+            float ta = below ? bg[ai] : fg[ai], ba = below ? fg[ai] : bg[ai];
+            if (b->clamp) ta = clamp01(ta);
+            if (b->mode >= 6) {
+              u = c == ai ? bot : bot + top * ta;
+            } else {
+              float na = ta + ba * (1 - ta);
+              if (c == ai) u = na;
+              else if (pre) u = top + bot * (1 - ta);
+              else u = na > 0 ? (top * ta + bot * ba * (1 - ta)) / na : 0;
+            }
+          }
+          pl[c][o] = u;
+        }
+      }
+  }
+  free(bg);
+  return PD_OK;
+}
+
 static int lf_global(fstate *s, jx_br *br) {
   jx_ctx *x = s->x;
   jx_frame *f = s->f;
   int err, fe = 0;
-  if (f->flags & (JX_PATCHES | JX_SPLINES | JX_NOISE))
-    return PD_ERR_UNSUPPORTED;
+  if (f->flags & JX_SPLINES) return PD_ERR_UNSUPPORTED;
+  if ((f->flags & JX_PATCHES) && (err = read_patches(s, br))) return err;
+  /* film grain strengths; the grain itself is not synthesized */
+  if (f->flags & JX_NOISE)
+    for (int i = 0; i < 8; i++) jx_bits(br, 10);
   s->lfq[0] = 1.0f / 32;
   s->lfq[1] = 1.0f / 4;
   s->lfq[2] = 1.0f / 2;
@@ -2120,6 +2275,10 @@ static int lf_global(fstate *s, jx_br *br) {
   if (!f->modular) {
     if ((err = jx_vd_new(&s->vd, &x->m, f, s->lfq))) return err;
     if ((err = jx_vd_lfglobal(s->vd, br))) return err;
+    if (f->flags & JX_LFFRAME) {
+      const jx_plane_set *lf = &x->lf[f->lf_level & 3];
+      if ((err = jx_vd_set_lf(s->vd, lf->p, lf->w, lf->h))) return err;
+    }
   }
   if (jx_bits(br, 1)) {
     size_t lim = 1024 + (size_t)f->cw * f->ch * (x->ncolor + x->m.nec) / 16;
@@ -2185,80 +2344,173 @@ static int chan_to_float(const jx_chan *c, uint32_t bits, uint32_t exp,
   return PD_OK;
 }
 
-void jx_xyb_to_rgb(const jx_meta *m, float *const *p, size_t n);
+typedef struct {
+  const float *in;
+  float *out, k[8][8][25];
+  uint32_t w, h, ow, oh, n;
+} up_ctx;
 
-/* frame output: planes of cw * ch, color first, then extra channels */
+static void up_task(void *ctx, int i) {
+  const up_ctx *t = (const up_ctx *)ctx;
+  uint32_t n = t->n, w = t->w;
+  const float *r[5];
+  for (int k = 0; k < 5; k++) {
+    int64_t y = (int64_t)i + k - 2;
+    while (y < 0 || y >= t->h) y = y < 0 ? -y - 1 : 2 * (int64_t)t->h - 1 - y;
+    r[k] = t->in + (size_t)y * w;
+  }
+  for (uint32_t x = 0; x < w; x++) {
+    float v[25], lo, hi;
+    for (int j = 0; j < 5; j++) {
+      int64_t q = (int64_t)x + j - 2;
+      while (q < 0 || q >= w) q = q < 0 ? -q - 1 : 2 * (int64_t)w - 1 - q;
+      for (int k = 0; k < 5; k++) v[k * 5 + j] = r[k][q];
+    }
+    lo = hi = v[0];
+    for (int k = 1; k < 25; k++) {
+      if (v[k] < lo) lo = v[k];
+      if (v[k] > hi) hi = v[k];
+    }
+    for (uint32_t sy = 0; sy < n && (uint32_t)i * n + sy < t->oh; sy++)
+      for (uint32_t sx = 0; sx < n && x * n + sx < t->ow; sx++) {
+        float a = 0;
+        for (int k = 0; k < 25; k++) a += v[k] * t->k[sy][sx][k];
+        t->out[(size_t)((uint32_t)i * n + sy) * t->ow + x * n + sx] =
+            a < lo ? lo : a > hi ? hi : a;
+      }
+  }
+}
+
+/* edge-aware 5x5 upsampling by n = 2, 4 or 8, clamped to the source range */
+static int upsample(const jx_meta *m, const float *in, uint32_t w, uint32_t h,
+                    uint32_t n, float *out, uint32_t ow, uint32_t oh,
+                    int threads) {
+  if (n != 2 && n != 4 && !(n == 8 && m->has_up8)) return PD_ERR_UNSUPPORTED;
+  if ((ow + n - 1) / n != w || (oh + n - 1) / n != h) return PD_ERR_CORRUPT;
+  const float *wt = n == 2 ? m->up2 : n == 4 ? m->up4 : m->up8;
+  up_ctx *t = (up_ctx *)malloc(sizeof(up_ctx));
+  if (!t) return PD_ERR_NOMEM;
+  t->in = in, t->out = out, t->n = n;
+  t->w = w, t->h = h, t->ow = ow, t->oh = oh;
+  uint32_t half = n / 2, dim = 5 * half;
+  for (uint32_t sy = 0; sy < n; sy++)
+    for (uint32_t sx = 0; sx < n; sx++)
+      for (uint32_t k = 0; k < 25; k++) {
+        /* one quadrant is stored, as a symmetric matrix */
+        uint32_t fy = sy < half ? sy : n - 1 - sy;
+        uint32_t fx = sx < half ? sx : n - 1 - sx;
+        uint32_t ky = sy < half ? k / 5 : 4 - k / 5;
+        uint32_t kx = sx < half ? k % 5 : 4 - k % 5;
+        uint32_t a = fy * 5 + ky, b = fx * 5 + kx;
+        uint32_t lo = a < b ? a : b, hi = a < b ? b : a;
+        t->k[sy][sx][k] = wt[dim * lo - lo * (lo + 1) / 2 + hi];
+      }
+  pd_parallel_for((int)h, threads, up_task, t);
+  free(t);
+  return PD_OK;
+}
+
+static int keep_planes(jx_plane_set *r, const float *p, uint32_t w, uint32_t h,
+                       uint32_t np) {
+  size_t sz = (size_t)w * h * np * sizeof(float);
+  free(r->p);
+  r->p = (float *)malloc(sz);
+  if (!r->p) return PD_ERR_NOMEM;
+  memcpy(r->p, p, sz);
+  r->w = w, r->h = h, r->np = np;
+  return PD_OK;
+}
+
+/* frame output: planes of fw * fh, color first, then extra channels */
 static int frame_planes(fstate *s, float **out) {
   jx_ctx *x = s->x;
   jx_frame *f = s->f;
-  uint32_t np = x->nplanes, w = f->cw, h = f->ch;
-  size_t n = (size_t)w * h;
-  float *pl = (float *)malloc(n * np * sizeof(float));
-  if (!pl) return PD_ERR_NOMEM;
-  int err = PD_OK;
+  uint32_t w = f->cw, h = f->ch, nec = x->m.nec;
+  uint32_t fw = f->type == 1 ? w : f->w, fh = f->type == 1 ? h : f->h;
+  uint32_t nc = f->modular && !x->m.xyb ? x->ncolor : 3, np = nc + nec;
+  size_t n = (size_t)w * h, fn = (size_t)fw * fh;
   jx_mimg *gm = &s->gm;
-  uint32_t nc = f->modular ? (x->m.xyb ? 3 : x->ncolor) : 0;
-  if (gm->nch != nc + x->m.nec) {
-    err = PD_ERR_CORRUPT;
+  uint32_t mc = f->modular ? nc : 0;
+  if (gm->nch != mc + nec) return PD_ERR_CORRUPT;
+  int err = PD_OK;
+  float *pl = (float *)malloc(fn * np * sizeof(float));
+  float **p = (float **)calloc(np, sizeof(float *)); /* before upsampling */
+  float **q = (float **)calloc(np, sizeof(float *)); /* frame-size subset */
+  if (!pl || !p || !q) {
+    err = PD_ERR_NOMEM;
     goto out;
   }
-  if (!f->modular) {
-    float *q[3] = {pl, pl + n, pl + 2 * n};
-    if (x->ncolor == 1) {
-      float *g = (float *)malloc(n * 3 * sizeof(float));
-      if (!g) {
-        err = PD_ERR_NOMEM;
-        goto out;
-      }
-      float *q3[3] = {g, g + n, g + 2 * n};
-      err = jx_vd_finish(s->vd, q3, x->threads);
-      if (!err) memcpy(pl, g + n, n * sizeof(float));
-      free(g);
-    } else {
-      err = jx_vd_finish(s->vd, q, x->threads);
+  for (uint32_t c = 0; c < np; c++) {
+    const jx_chan *g = c < nc ? NULL : &gm->ch[mc + c - nc];
+    uint32_t cw = g ? g->w : w, ch = g ? g->h : h;
+    p[c] = cw == fw && ch == fh
+               ? pl + fn * c
+               : (float *)malloc((size_t)cw * ch * sizeof(float));
+    if (!p[c]) {
+      err = PD_ERR_NOMEM;
+      goto out;
     }
-    if (err) goto out;
+    if (cw == w && ch == h) q[c] = p[c];
+    if (g && (err = chan_to_float(g, x->m.ec[c - nc].bits,
+                                  x->m.ec[c - nc].exp_bits, p[c], cw, ch)))
+      goto out;
+  }
+  if (!f->modular) {
+    err = jx_vd_finish(s->vd, p);
   } else if (x->m.xyb) {
     for (int c = 0; c < 3; c++)
       if (!gm->ch[c].p || gm->ch[c].w != w || gm->ch[c].h != h) {
         err = PD_ERR_CORRUPT;
         goto out;
       }
-    float *t3 = x->ncolor == 1 ? (float *)malloc(n * 3 * sizeof(float)) : pl;
-    if (!t3) {
-      err = PD_ERR_NOMEM;
-      goto out;
-    }
-    float *q[3] = {t3, t3 + n, t3 + 2 * n};
     for (size_t i = 0; i < n; i++) {
       float Y = (float)gm->ch[0].p[i], X = (float)gm->ch[1].p[i];
       float B = (float)gm->ch[2].p[i] + Y;
-      q[0][i] = X * s->lfq[0];
-      q[1][i] = Y * s->lfq[1];
-      q[2][i] = B * s->lfq[2];
-    }
-    jx_xyb_to_rgb(&x->m, q, n);
-    if (t3 != pl) {
-      memcpy(pl, q[1], n * sizeof(float));
-      free(t3);
+      p[0][i] = X * s->lfq[0];
+      p[1][i] = Y * s->lfq[1];
+      p[2][i] = B * s->lfq[2];
     }
   } else {
     for (uint32_t c = 0; c < nc && !err; c++)
-      err = chan_to_float(&gm->ch[c], x->m.bits, x->m.exp_bits,
-                          pl + n * c, w, h);
-    if (err) goto out;
+      err = chan_to_float(&gm->ch[c], x->m.bits, x->m.exp_bits, p[c], w, h);
   }
-  for (uint32_t e = 0; e < x->m.nec; e++) {
-    const jx_chan *c = &gm->ch[nc + e];
-    float *o = pl + n * (x->ncolor + e);
-    if (c->w == w && c->h == h) {
-      err = chan_to_float(c, x->m.ec[e].bits, x->m.ec[e].exp_bits, o, w, h);
-    } else {
-      err = PD_ERR_UNSUPPORTED;
-    }
-    if (err) goto out;
+  if (err) goto out;
+  if (nc == 3) err = jx_filters(s->vd, f, p, x->threads);
+  else if (f->gab || f->epf_iters) err = PD_ERR_UNSUPPORTED;
+  if (!err && s->npatch) err = draw_patches(s, q, nc);
+  if (err) goto out;
+  for (uint32_t c = 0; c < np; c++) {
+    if (p[c] == pl + fn * c) continue;
+    uint32_t cw = c < nc ? w : gm->ch[mc + c - nc].w;
+    uint32_t ch = c < nc ? h : gm->ch[mc + c - nc].h;
+    uint32_t e =
+        c < nc ? f->ups : f->ec_ups[c - nc] << x->m.ec[c - nc].shift;
+    if ((err = upsample(&x->m, p[c], cw, ch, e, pl + fn * c, fw, fh,
+                        x->threads)))
+      goto out;
+  }
+  if (f->type == 1) {
+    err = keep_planes(&x->lf[(f->lf_level - 1) & 3], pl, fw, fh, np);
+    goto out;
+  }
+  if (f->save_before_ct &&
+      (err = keep_planes(&x->raw[f->save_ref], pl, fw, fh, np)))
+    goto out;
+  if (f->type == 2) goto out;
+  if (nc == 3) {
+    float *rgb[3] = {pl, pl + fn, pl + 2 * fn};
+    err = jx_to_rgb(&x->m, f, rgb, fn, x->threads);
+  }
+  if (nc > x->ncolor) {
+    memcpy(pl, pl + fn, fn * sizeof(float));
+    memmove(pl + fn, pl + 3 * fn, fn * nec * sizeof(float));
   }
 out:
+  if (p && pl)
+    for (uint32_t c = 0; c < np; c++)
+      if (p[c] != pl + fn * c) free(p[c]);
+  free(p);
+  free(q);
   if (err) {
     free(pl);
     return err;
@@ -2380,7 +2632,7 @@ static int decode_frame(jx_ctx *x, const uint8_t *cs, size_t n, size_t *pos,
   if (s.vd) {
     jx_br b;
     sec_br(&s, 1 + f->nlf, &b);
-    if ((err = jx_vd_hfglobal(s.vd, &b))) goto out;
+    if ((err = jx_vd_hfglobal(s.vd, &b, &s.gt, &s.gc))) goto out;
     if (s.sbr) sbr = b;
   }
   for (uint32_t p = 0; p < f->npass && !err; p++) {
@@ -2403,6 +2655,8 @@ static int decode_frame(jx_ctx *x, const uint8_t *cs, size_t n, size_t *pos,
   *pos += hdr + (size_t)total;
 out:
   jx_vd_free(s.vd);
+  free(s.patches);
+  free(s.pblend);
   jx_mimg_free(&s.gm);
   jx_tree_free(&s.gt);
   jx_code_free(&s.gc);
@@ -2429,8 +2683,6 @@ static int byte_kind2(uint8_t b) {
   if (b > 240) return 3;
   return 4;
 }
-
-int jx_icc_unpack(const uint8_t *enc, size_t n, pd_buf *out);
 
 static int read_icc(jx_br *br, jx_meta *m) {
   uint64_t sz = jx_u64(br);
@@ -2471,13 +2723,6 @@ static int read_icc(jx_br *br, jx_meta *m) {
   }
   free(b);
   return err;
-}
-
-int jx_icc_unpack(const uint8_t *enc, size_t n, pd_buf *out) {
-  (void)enc;
-  (void)n;
-  (void)out;
-  return PD_ERR_UNSUPPORTED;
 }
 
 /* collects the codestream from a bare stream or an ISOBMFF container */
@@ -2526,11 +2771,6 @@ static int get_codestream(const uint8_t *d, size_t n, pd_buf *cs,
   *len = cs->n;
   return PD_OK;
 }
-
-typedef struct {
-  float *p;
-  uint32_t w, h;
-} jx_plane_set;
 
 static int alpha_index(const jx_meta *m) {
   for (uint32_t i = 0; i < m->nec; i++)
@@ -2637,7 +2877,7 @@ static int to_image(const jx_ctx *x, const float *cv, pd_image *out) {
       }
     }
   }
-  if (m->icc && m->icc_len && !m->xyb)
+  if (m->icc_len)
     return pd_image_set_icc(out, m->icc, m->icc_len);
   return PD_OK;
 }
@@ -2695,6 +2935,7 @@ int pd_jxl_decode(const uint8_t *d, size_t n, pd_image *out) {
     goto out;
   }
   if (x.m.want_icc && (err = read_icc(&br, &x.m))) goto out;
+  if ((err = jx_color_setup(&x.m))) goto out;
   jx_zpad(&br);
   if (jx_br_bad(&br)) {
     err = PD_ERR_CORRUPT;
@@ -2720,14 +2961,21 @@ int pd_jxl_decode(const uint8_t *d, size_t n, pd_image *out) {
     }
     jx_frame f;
     if ((err = decode_frame(&x, cs, cn, &pos, &f, &fp))) break;
-    if (f.ups > 1 || f.type == 1 || f.type == 2) {
-      err = PD_ERR_UNSUPPORTED;
-      break;
+    if (f.save_before_ct && f.type != 1) {
+      free(refs[f.save_ref].p);
+      refs[f.save_ref].p = NULL;
+    }
+    if (f.type == 1 || f.type == 2) {
+      free(fp);
+      fp = NULL;
+      continue;
     }
     if ((err = blend_frame(&x, &f, fp, canvas, refs))) break;
     free(fp);
     fp = NULL;
-    if (!f.is_last && f.type != 1 && (!f.duration || f.save_ref)) {
+    if (!f.is_last && !f.save_before_ct && (!f.duration || f.save_ref)) {
+      free(x.raw[f.save_ref].p);
+      x.raw[f.save_ref].p = NULL;
       jx_plane_set *r = &refs[f.save_ref & 3];
       if (!r->p) r->p = (float *)malloc(csz * sizeof(float));
       if (!r->p) {
@@ -2745,7 +2993,11 @@ out:
   if (err) pd_image_free(out);
   free(fp);
   free(canvas);
-  for (int i = 0; i < 4; i++) free(refs[i].p);
+  for (int i = 0; i < 4; i++) {
+    free(refs[i].p);
+    free(x.raw[i].p);
+    free(x.lf[i].p);
+  }
   free(x.m.ec);
   free(x.m.icc);
   pd_buf_free(&cb);

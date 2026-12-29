@@ -39,8 +39,15 @@ static const uint16_t nz_ctx[64] = {
 /* default quant parameters: distance bands per channel */
 typedef struct {
   int n;
-  double b[3][8];
+  double b[3][17];
 } jx_bands;
+
+/* one table's parameters; mode numbers are the bitstream's */
+typedef struct {
+  int mode;
+  double a[3][9];
+  jx_bands b, b2;
+} jx_qparam;
 
 static const jx_bands qp_dct = {6,
                                 {{3150.0, 0.0, -0.4, -0.4, -0.4, -2.0},
@@ -187,7 +194,7 @@ static double band_mult(double v) { return v > 0 ? 1 + v : 1 / (1 - v); }
 static int quant_weights(uint32_t rows, uint32_t cols, const jx_bands *p,
                          double *out) {
   for (int c = 0; c < 3; c++) {
-    double bands[16];
+    double bands[17];
     bands[0] = p->b[c][0];
     if (bands[0] < 1e-8) return PD_ERR_CORRUPT;
     for (int i = 1; i < p->n; i++) {
@@ -217,27 +224,27 @@ static int quant_weights(uint32_t rows, uint32_t cols, const jx_bands *p,
   return PD_OK;
 }
 
-static int afv_table(double *w) {
+static int afv_table(const jx_qparam *q, double *w) {
   double w48[3 * 32], w44[3 * 16];
-  int err = quant_weights(4, 8, &qp_dct4x8, w48);
-  if (!err) err = quant_weights(4, 4, &qp_dct4, w44);
+  int err = quant_weights(4, 8, &q->b, w48);
+  if (!err) err = quant_weights(4, 4, &q->b2, w44);
   if (err) return err;
   const double lo = 0.8517778890324296, hi = 12.97166202570235 - lo + 1e-6;
   for (int c = 0; c < 3; c++) {
     double bands[4];
-    bands[0] = afv_w[c][5];
+    bands[0] = q->a[c][5];
     if (bands[0] < 1e-8) return PD_ERR_CORRUPT;
     for (int i = 1; i < 4; i++) {
-      bands[i] = bands[i - 1] * band_mult(afv_w[c][i + 5]);
+      bands[i] = bands[i - 1] * band_mult(q->a[c][i + 5]);
       if (bands[i] < 1e-8) return PD_ERR_CORRUPT;
     }
     double *o = w + c * 64;
     o[0] = 1;
-    o[8] = afv_w[c][0];
-    o[1] = afv_w[c][1];
-    o[16] = afv_w[c][2];
-    o[2] = afv_w[c][3];
-    o[18] = afv_w[c][4];
+    o[8] = q->a[c][0];
+    o[1] = q->a[c][1];
+    o[16] = q->a[c][2];
+    o[2] = q->a[c][3];
+    o[18] = q->a[c][4];
     for (int y = 0; y < 4; y++)
       for (int x = 0; x < 4; x++) {
         if (x < 2 && y < 2) continue;
@@ -261,34 +268,20 @@ static int afv_table(double *w) {
 }
 
 /* fills w (3 * rows * cols weights) for default table t */
-static int default_weights(int t, double *w) {
-  static const jx_bands *simple[9] = {&qp_dct, NULL, NULL, NULL, &qp_dct16,
-                                      &qp_dct32, &qp_dct8x16, &qp_dct8x32,
-                                      &qp_dct16x32};
-  uint32_t R = qt_r[t] * 8u, C = qt_c[t] * 8u;
-  if (t < 9 && simple[t]) return quant_weights(R, C, simple[t], w);
-  if (t >= 11) {
-    static const double mul[6] = {0.9, 0.65, 1.8, 1.3, 3.6, 2.6};
-    jx_bands b;
-    b.n = 8;
+static int table_weights(int t, const jx_qparam *q, double *w) {
+  if (q->mode == 6) return quant_weights(qt_r[t] * 8u, qt_c[t] * 8u, &q->b, w);
+  if (q->mode == 1) {
     for (int c = 0; c < 3; c++) {
-      b.b[c][0] = mul[t - 11] * ((t - 11) & 1 ? big_rect[c] : big_sq[c]);
-      for (int i = 0; i < 7; i++) b.b[c][i + 1] = big_tail[c][i];
-    }
-    return quant_weights(R, C, &b, w);
-  }
-  if (t == 1) {
-    for (int c = 0; c < 3; c++) {
-      for (int i = 0; i < 64; i++) w[c * 64 + i] = id_w[c][0];
-      w[c * 64 + 1] = w[c * 64 + 8] = id_w[c][1];
-      w[c * 64 + 9] = id_w[c][2];
+      for (int i = 0; i < 64; i++) w[c * 64 + i] = q->a[c][0];
+      w[c * 64 + 1] = w[c * 64 + 8] = q->a[c][1];
+      w[c * 64 + 9] = q->a[c][2];
     }
     return PD_OK;
   }
-  if (t == 2) {
+  if (q->mode == 2) {
     for (int c = 0; c < 3; c++) {
       double *o = w + c * 64;
-      const double *d = dct2_w[c];
+      const double *d = q->a[c];
       o[0] = 1;
       o[1] = o[8] = d[0];
       o[9] = d[1];
@@ -305,27 +298,59 @@ static int default_weights(int t, double *w) {
     }
     return PD_OK;
   }
-  if (t == 3) {
+  if (q->mode == 3) {
     double w44[48];
-    int err = quant_weights(4, 4, &qp_dct4, w44);
+    int err = quant_weights(4, 4, &q->b, w44);
     if (err) return err;
-    for (int c = 0; c < 3; c++)
+    for (int c = 0; c < 3; c++) {
       for (int y = 0; y < 8; y++)
         for (int x = 0; x < 8; x++)
           w[c * 64 + y * 8 + x] = w44[c * 16 + (y / 2) * 4 + x / 2];
+      w[c * 64 + 1] /= q->a[c][0];
+      w[c * 64 + 8] /= q->a[c][0];
+      w[c * 64 + 9] /= q->a[c][1];
+    }
     return PD_OK;
   }
-  if (t == 9) {
+  if (q->mode == 4) {
     double w48[96];
-    int err = quant_weights(4, 8, &qp_dct4x8, w48);
+    int err = quant_weights(4, 8, &q->b, w48);
     if (err) return err;
-    for (int c = 0; c < 3; c++)
+    for (int c = 0; c < 3; c++) {
       for (int y = 0; y < 8; y++)
         for (int x = 0; x < 8; x++)
           w[c * 64 + y * 8 + x] = w48[c * 32 + (y / 2) * 8 + x];
+      w[c * 64 + 8] /= q->a[c][0];
+    }
     return PD_OK;
   }
-  return afv_table(w);
+  return afv_table(q, w);
+}
+
+static int default_weights(int t, double *w) {
+  static const jx_bands *simple[9] = {&qp_dct, NULL, NULL, NULL, &qp_dct16,
+                                      &qp_dct32, &qp_dct8x16, &qp_dct8x32,
+                                      &qp_dct16x32};
+  jx_qparam q;
+  memset(&q, 0, sizeof(q));
+  q.mode = t < 9 && simple[t] ? 6 : t < 4 ? t : t == 9 ? 4 : t == 10 ? 5 : 6;
+  for (int c = 0; c < 3; c++)
+    for (int i = 0; i < 9; i++)
+      q.a[c][i] = t == 1 && i < 3   ? id_w[c][i]
+                  : t == 2 && i < 6 ? dct2_w[c][i]
+                  : t == 10         ? afv_w[c][i]
+                                    : 1;
+  q.b = t < 9 && simple[t] ? *simple[t] : t == 3 ? qp_dct4 : qp_dct4x8;
+  q.b2 = qp_dct4;
+  if (t >= 11) {
+    static const double mul[6] = {0.9, 0.65, 1.8, 1.3, 3.6, 2.6};
+    q.b.n = 8;
+    for (int c = 0; c < 3; c++) {
+      q.b.b[c][0] = mul[t - 11] * ((t - 11) & 1 ? big_rect[c] : big_sq[c]);
+      for (int i = 0; i < 7; i++) q.b.b[c][i + 1] = big_tail[c][i];
+    }
+  }
+  return table_weights(t, &q, w);
 }
 
 static void natural_order(int o, uint32_t *out) {
@@ -393,6 +418,8 @@ struct jx_vd {
   float *px[3];
   int32_t *coef[3];
   float xdm, bdm;
+  int hs[3], vs[3], sub; /* chroma shifts per channel */
+  int have_lf;
   int err;
 };
 
@@ -418,15 +445,25 @@ void jx_vd_free(jx_vd *v) {
 int jx_vd_new(jx_vd **out, const jx_meta *m, const jx_frame *f,
               const float *lfq) {
   *out = NULL;
-  if (f->ycbcr || !m->xyb) return PD_ERR_UNSUPPORTED;
   jx_vd *v = (jx_vd *)calloc(1, sizeof(jx_vd));
   if (!v) return PD_ERR_NOMEM;
   *out = v;
   v->m = m;
   v->f = f;
   memcpy(v->lfq, lfq, sizeof(v->lfq));
-  v->bw = (f->cw + 7) / 8;
-  v->bh = (f->ch + 7) / 8;
+  static const uint8_t mh[4] = {0, 1, 1, 0}, mv[4] = {0, 1, 0, 1};
+  int xh = 0, xv = 0;
+  for (int c = 0; c < 3; c++) {
+    if (mh[f->jup[c]] > xh) xh = 1;
+    if (mv[f->jup[c]] > xv) xv = 1;
+  }
+  for (int c = 0; c < 3; c++) {
+    v->hs[c] = xh - mh[f->jup[c]];
+    v->vs[c] = xv - mv[f->jup[c]];
+    v->sub |= v->hs[c] | v->vs[c];
+  }
+  v->bw = ((f->cw + (8u << xh) - 1) / (8u << xh)) << xh;
+  v->bh = ((f->ch + (8u << xv) - 1) / (8u << xv)) << xv;
   v->pw = v->bw * 8;
   v->ph = v->bh * 8;
   v->tw = (v->bw + 7) / 8;
@@ -496,7 +533,7 @@ int jx_vd_lfglobal(jx_vd *v, jx_br *br) {
   }
   v->cfac = 84;
   v->base_x = 0;
-  v->base_b = 1;
+  v->base_b = v->m->xyb ? 1.0f : 0.0f;
   int lx = 0, lb = 0;
   if (!jx_bits(br, 1)) {
     v->cfac = (float)jx_u32(br, dcf);
@@ -525,33 +562,52 @@ static int lf_dc(jx_vd *v, jx_br *br, uint32_t lg, const jx_tree *gt,
   mi.nch = 3;
   mi.ch = (jx_chan *)calloc(3, sizeof(jx_chan));
   if (!mi.ch) return PD_ERR_NOMEM;
-  for (int c = 0; c < 3; c++) mi.ch[c] = (jx_chan){w, h, 0, 0, NULL};
+  static const int src[3] = {1, 0, 2}; /* X, Y, B in stream order Y X B */
+  uint32_t cw[3], chh[3];
+  for (int c = 0; c < 3; c++) {
+    cw[c] = w >> v->hs[c];
+    chh[c] = h >> v->vs[c];
+    mi.ch[src[c]] = (jx_chan){cw[c], chh[c], 0, 0, NULL};
+  }
   int err = jx_mod_stream(br, &mi, 1 + lg, gt, gc, 0, NULL);
   if (!err) err = jx_mod_undo(&mi, 0);
   if (!err && (mi.nch != 3 || !mi.ch[0].p || !mi.ch[1].p || !mi.ch[2].p))
     err = PD_ERR_CORRUPT;
   for (int c = 0; c < 3 && !err; c++)
-    if (mi.ch[c].w != w || mi.ch[c].h != h) err = PD_ERR_CORRUPT;
+    if (mi.ch[src[c]].w != cw[c] || mi.ch[src[c]].h != chh[c])
+      err = PD_ERR_CORRUPT;
   if (err) {
     jx_mimg_free(&mi);
     return err;
   }
   float s = 1.0f / (float)(1 << ep);
   float fx = v->mul_dc[0] * s, fy = v->mul_dc[1] * s, fb = v->mul_dc[2] * s;
+  if (v->sub) {
+    for (int c = 0; c < 3; c++)
+      for (uint32_t y = 0; y < chh[c]; y++)
+        for (uint32_t x = 0; x < cw[c]; x++)
+          v->dc[c][(size_t)((y0 >> v->vs[c]) + y) * v->bw +
+                   (x0 >> v->hs[c]) + x] =
+              (float)mi.ch[src[c]].p[(size_t)y * cw[c] + x] * v->mul_dc[c] * s;
+  }
   for (uint32_t y = 0; y < h; y++) {
-    const int32_t *qy = mi.ch[0].p + (size_t)y * w;
-    const int32_t *qx = mi.ch[1].p + (size_t)y * w;
-    const int32_t *qb = mi.ch[2].p + (size_t)y * w;
+    const int32_t *qy = mi.ch[0].p + (size_t)(y >> v->vs[1]) * cw[1];
+    const int32_t *qx = mi.ch[1].p + (size_t)(y >> v->vs[0]) * cw[0];
+    const int32_t *qb = mi.ch[2].p + (size_t)(y >> v->vs[2]) * cw[2];
     size_t o = (size_t)(y0 + y) * v->bw + x0;
     for (uint32_t x = 0; x < w; x++) {
-      float Y = (float)qy[x] * fy;
-      v->dc[1][o + x] = Y;
-      v->dc[0][o + x] = (float)qx[x] * fx + v->cfl_x * Y;
-      v->dc[2][o + x] = (float)qb[x] * fb + v->cfl_b * Y;
+      int32_t vy = qy[x >> v->hs[1]], vx = qx[x >> v->hs[0]];
+      int32_t vb = qb[x >> v->hs[2]];
+      if (!v->sub) {
+        float Y = (float)vy * fy;
+        v->dc[1][o + x] = Y;
+        v->dc[0][o + x] = (float)vx * fx + v->cfl_x * Y;
+        v->dc[2][o + x] = (float)vb * fb + v->cfl_b * Y;
+      }
       uint32_t bx = 0, by = 0, bb = 0;
-      for (uint32_t t = 0; t < v->nlft[0]; t++) bx += qx[x] > v->lft[0][t];
-      for (uint32_t t = 0; t < v->nlft[1]; t++) by += qy[x] > v->lft[1][t];
-      for (uint32_t t = 0; t < v->nlft[2]; t++) bb += qb[x] > v->lft[2][t];
+      for (uint32_t t = 0; t < v->nlft[0]; t++) bx += vx > v->lft[0][t];
+      for (uint32_t t = 0; t < v->nlft[1]; t++) by += vy > v->lft[1][t];
+      for (uint32_t t = 0; t < v->nlft[2]; t++) bb += vb > v->lft[2][t];
       uint32_t k = (bx * (v->nlft[2] + 1) + bb) * (v->nlft[1] + 1) + by;
       v->dcidx[o + x] = (uint8_t)k;
     }
@@ -647,10 +703,18 @@ static int lf_meta(jx_vd *v, jx_br *br, uint32_t lg, const jx_tree *gt,
 
 int jx_vd_lfgroup(jx_vd *v, jx_br *br, uint32_t lg, int part,
                   const jx_tree *gt, const jx_code *gc) {
-  if (v->f->flags & JX_LFFRAME) return PD_ERR_UNSUPPORTED;
+  if (part == 0 && v->have_lf) return PD_OK;
   int err = part == 0 ? lf_dc(v, br, lg, gt, gc) : lf_meta(v, br, lg, gt, gc);
   if (!err && jx_br_bad(br)) err = PD_ERR_CORRUPT;
   return err;
+}
+
+int jx_vd_set_lf(jx_vd *v, const float *p, uint32_t w, uint32_t h) {
+  if (!p || w != v->bw || h != v->bh || v->sub) return PD_ERR_CORRUPT;
+  size_t n = (size_t)w * h;
+  for (int c = 0; c < 3; c++) memcpy(v->dc[c], p + n * c, n * sizeof(float));
+  v->have_lf = 1;
+  return PD_OK;
 }
 
 static void dc_smooth(jx_vd *v) {
@@ -694,7 +758,7 @@ static void dc_smooth(jx_vd *v) {
   }
 }
 
-static int build_qtab(jx_vd *v, int t) {
+static int build_qtab(jx_vd *v, int t, const jx_qparam *qp) {
   if (v->qtab[t]) return PD_OK;
   size_t n = (size_t)qt_r[t] * qt_c[t] * 64;
   double *w = (double *)malloc(3 * n * sizeof(double));
@@ -704,7 +768,7 @@ static int build_qtab(jx_vd *v, int t) {
     free(q);
     return PD_ERR_NOMEM;
   }
-  int err = default_weights(t, w);
+  int err = qp ? table_weights(t, qp, w) : default_weights(t, w);
   for (size_t i = 0; i < 3 * n && !err; i++) {
     if (!(w[i] > 0)) err = PD_ERR_CORRUPT;
     else q[i] = (float)(1.0 / w[i]);
@@ -722,20 +786,87 @@ static const uint32_t ord_size[13] = {64,   64,   256,   1024, 128,
                                       256,  512,  4096,  2048, 16384,
                                       8192, 65536, 32768};
 
-int jx_vd_hfglobal(jx_vd *v, jx_br *br) {
+static void read_bands(jx_br *br, jx_bands *b, int *fe) {
+  b->n = (int)jx_bits(br, 4) + 1;
+  for (int c = 0; c < 3; c++) {
+    for (int i = 0; i < b->n; i++) b->b[c][i] = jx_f16(br, fe);
+    b->b[c][0] *= 64;
+  }
+}
+
+static int read_qtab(jx_vd *v, jx_br *br, int t, const jx_tree *gt,
+                     const jx_code *gc) {
+  uint32_t mode = jx_bits(br, 3);
+  if (mode == 0) return PD_OK;
+  int fe = 0;
+  if (mode != 7) {
+    static const uint8_t na[7] = {0, 3, 6, 2, 1, 9, 0};
+    static const uint8_t scaled[7] = {0, 3, 6, 0, 0, 6, 0};
+    if (mode < 6 && qt_c[t] * qt_r[t] != 1) return PD_ERR_CORRUPT;
+    jx_qparam q;
+    memset(&q, 0, sizeof(q));
+    q.mode = (int)mode;
+    for (int c = 0; c < 3; c++)
+      for (int i = 0; i < na[mode]; i++) {
+        q.a[c][i] = jx_f16(br, &fe);
+        if (i < scaled[mode]) q.a[c][i] *= 64;
+        else if (mode < 5 && !(q.a[c][i] > 1e-8)) return PD_ERR_CORRUPT;
+      }
+    if (mode >= 3) read_bands(br, &q.b, &fe);
+    if (mode == 5) read_bands(br, &q.b2, &fe);
+    return fe || jx_br_bad(br) ? PD_ERR_CORRUPT : build_qtab(v, t, &q);
+  }
+  float den = jx_f16(br, &fe);
+  if (fe || !(den > 1e-8f)) return PD_ERR_CORRUPT;
+  uint32_t w = qt_c[t] * 8u, h = qt_r[t] * 8u;
+  size_t n = (size_t)w * h;
+  jx_mimg mi;
+  memset(&mi, 0, sizeof(mi));
+  mi.bitdepth = 8;
+  mi.nch = 3;
+  mi.ch = (jx_chan *)calloc(3, sizeof(jx_chan));
+  float *q = (float *)malloc(3 * n * sizeof(float));
+  int err = mi.ch && q ? PD_OK : PD_ERR_NOMEM;
+  for (int c = 0; c < 3 && !err; c++) mi.ch[c] = (jx_chan){w, h, 0, 0, NULL};
+  if (!err)
+    err = jx_mod_stream(br, &mi, 1 + 3 * v->f->nlf + (uint32_t)t, gt, gc, 0,
+                        NULL);
+  if (!err) err = jx_mod_undo(&mi, 0);
+  if (!err && mi.nch != 3) err = PD_ERR_CORRUPT;
+  for (int c = 0; c < 3 && !err; c++) {
+    if (!mi.ch[c].p || mi.ch[c].w != w || mi.ch[c].h != h) {
+      err = PD_ERR_CORRUPT;
+      break;
+    }
+    for (size_t i = 0; i < n; i++) {
+      if (mi.ch[c].p[i] <= 0) err = PD_ERR_CORRUPT;
+      q[n * c + i] = (float)mi.ch[c].p[i] * den;
+    }
+  }
+  jx_mimg_free(&mi);
+  if (err) free(q);
+  else v->qtab[t] = q;
+  return err;
+}
+
+int jx_vd_hfglobal(jx_vd *v, jx_br *br, const jx_tree *gt, const jx_code *gc) {
   const jx_frame *f = v->f;
   int err;
-  if (!(f->flags & JX_SKIP_ALF)) dc_smooth(v);
+  if (!(f->flags & JX_SKIP_ALF) && !v->have_lf && !v->sub) dc_smooth(v);
   if (v->err) return v->err;
-  if (!jx_bits(br, 1)) return PD_ERR_UNSUPPORTED;
+  if (!jx_bits(br, 1))
+    for (int t = 0; t < 17; t++)
+      if ((err = read_qtab(v, br, t, gt, gc))) return err;
   int used[17] = {0};
   size_t nb = (size_t)v->bw * v->bh;
   for (size_t i = 0; i < nb; i++) {
     if (v->acs[i] == 0xFF) return PD_ERR_CORRUPT;
+    if (v->sub && acs_cx[v->acs[i] & 0x7F] * acs_cy[v->acs[i] & 0x7F] > 1)
+      return PD_ERR_CORRUPT;
     used[acs_qt[v->acs[i] & 0x7F]] = 1;
   }
   for (int t = 0; t < 17; t++)
-    if (used[t] && (err = build_qtab(v, t))) return err;
+    if (used[t] && (err = build_qtab(v, t, NULL))) return err;
   v->nhist = 1 + jx_bits(br, jx_ceillog2(f->ngroups));
   size_t per = 0;
   for (int o = 0; o < 13; o++) per += ord_size[o];
@@ -1081,7 +1212,8 @@ static int recon_block(jx_vd *v, uint32_t bx, uint32_t by, const int32_t *q,
   }
   for (int c = 0; c < 3; c++) {
     float *oc = co + (size_t)c * n;
-    const float *dc = v->dc[c] + o;
+    const float *dc = v->dc[c] + (size_t)(by >> v->vs[c]) * v->bw +
+                      (bx >> v->hs[c]);
     if (cov == 1) {
       oc[0] = dc[0];
       continue;
@@ -1104,7 +1236,9 @@ static int recon_block(jx_vd *v, uint32_t bx, uint32_t by, const int32_t *q,
       }
   }
   for (int c = 0; c < 3; c++) {
-    float *dst = v->px[c] + (size_t)by * 8 * v->pw + (size_t)bx * 8;
+    uint32_t sx = bx >> v->hs[c], sy = by >> v->vs[c];
+    if (sx << v->hs[c] != bx || sy << v->vs[c] != by) continue;
+    float *dst = v->px[c] + (size_t)sy * 8 * v->pw + (size_t)sx * 8;
     const float *oc = co + (size_t)c * n;
     if (cov == 1) {
       int err = small_idct(a, oc, dst, v->pw);
@@ -1156,16 +1290,21 @@ int jx_vd_group(jx_vd *v, jx_br *br, uint32_t pass, uint32_t g) {
       static const int corder[3] = {1, 0, 2};
       for (int ci = 0; ci < 3 && !err; ci++) {
         int c = corder[ci];
+        uint32_t sx = bx >> v->hs[c], sy = by >> v->vs[c];
+        if (sx << v->hs[c] != bx || sy << v->vs[c] != by) {
+          memset(q + (size_t)c * size, 0, size * sizeof(int32_t));
+          continue;
+        }
         uint32_t cm = c < 2 ? (uint32_t)(c ^ 1) : 2;
         uint32_t bc = v->bctx[((cm * 13 + ord) * (v->nqft + 1) + qi) *
                                   v->ndc +
                               v->dcidx[o]];
         uint8_t *nz = nzm + (size_t)c * gb * gb;
         uint32_t pred;
-        if (bx == 0 && by == 0) pred = 32;
-        else if (bx == 0) pred = nz[(by - 1) * gb];
-        else if (by == 0) pred = nz[bx - 1];
-        else pred = (nz[(by - 1) * gb + bx] + nz[by * gb + bx - 1] + 1) / 2;
+        if (sx == 0 && sy == 0) pred = 32;
+        else if (sx == 0) pred = nz[(sy - 1) * gb];
+        else if (sy == 0) pred = nz[sx - 1];
+        else pred = (nz[(sy - 1) * gb + sx] + nz[sy * gb + sx - 1] + 1) / 2;
         if (pred > 64) pred = 64;
         uint32_t pc = pred < 8 ? pred : 4 + pred / 2;
         uint32_t nzc = jx_dec_uint(&d, br, base + pc * nb + bc);
@@ -1176,7 +1315,7 @@ int jx_vd_group(jx_vd *v, jx_br *br, uint32_t pass, uint32_t g) {
         uint8_t st = (uint8_t)((nzc + cov - 1) >> lc);
         for (uint32_t iy = 0; iy < cy; iy++)
           for (uint32_t ix = 0; ix < cx; ix++)
-            nz[(by + iy) * gb + bx + ix] = st;
+            nz[(sy + iy) * gb + sx + ix] = st;
         int32_t *qc;
         if (v->coef[c]) {
           qc = v->coef[c] + ((size_t)(by0 + by) * 8) * v->pw +
@@ -1190,6 +1329,7 @@ int jx_vd_group(jx_vd *v, jx_br *br, uint32_t pass, uint32_t g) {
         uint32_t ho = base + nb * 37 + 458 * bc;
         uint32_t prev = nzc > size / 16 ? 0 : 1;
         for (uint32_t k = cov; k < size && nzc > 0; k++) {
+          if (nzc > size - k) break;
           uint32_t nl = (nzc + cov - 1) >> lc, kk = k >> lc;
           uint32_t ctx = ho + (nz_ctx[nl] + freq_ctx[kk]) * 2 + prev;
           uint32_t u = jx_dec_uint(&d, br, ctx);
@@ -1228,140 +1368,194 @@ out:
   return err;
 }
 
-PD_INLINE int64_t mirror(int64_t x, int64_t n) {
+PD_INLINE uint32_t mirror(int64_t x, int64_t n) {
   while (x < 0 || x >= n) x = x < 0 ? -x - 1 : 2 * n - 1 - x;
-  return x;
+  return (uint32_t)x;
 }
 
-static int gaborish(jx_vd *v, uint32_t w, uint32_t h) {
-  const jx_frame *f = v->f;
-  float *tmp = (float *)malloc((size_t)w * h * sizeof(float));
-  if (!tmp) return PD_ERR_NOMEM;
+enum { PAD = 3, BAND = 32 };
+
+/* copies a plane with a mirrored border so the filters need no edge cases */
+static void pad_plane(const float *p, uint32_t w, uint32_t h, float *o) {
+  size_t s = (size_t)w + 2 * PAD;
+  for (int64_t y = -PAD; y < (int64_t)h + PAD; y++) {
+    const float *r = p + (size_t)mirror(y, h) * w;
+    float *d = o + (size_t)(y + PAD) * s;
+    memcpy(d + PAD, r, w * sizeof(float));
+    for (int k = 1; k <= PAD; k++) {
+      d[PAD - k] = r[mirror(-k, w)];
+      d[PAD + w - 1 + k] = r[mirror((int64_t)w - 1 + k, w)];
+    }
+  }
+}
+
+typedef struct {
+  const jx_frame *f;
+  uint32_t w, h, bw;
+  float *const *out;
+  float *in[3];
+  const float *isig;
+  float cs[3], sm, bsm;
+  int kind, err;
+} filt;
+
+static void gab_task(void *ctx, int i) {
+  filt *t = (filt *)ctx;
+  const jx_frame *f = t->f;
+  size_t s = (size_t)t->w + 2 * PAD;
+  uint32_t y1 = (uint32_t)(i + 1) * BAND < t->h ? (uint32_t)(i + 1) * BAND
+                                                : t->h;
   for (int c = 0; c < 3; c++) {
     float w1 = 0.115169525f, w2 = 0.061248592f;
     if (f->gab_custom) {
       w1 = f->gab_w[2 * c];
       w2 = f->gab_w[2 * c + 1];
     }
-    float div = 1.0f / (1.0f + 4.0f * (w1 + w2));
-    float k0 = div, k1 = w1 * div, k2 = w2 * div;
-    float *p = v->px[c];
-    size_t s = v->pw;
-    for (uint32_t y = 0; y < h; y++) {
-      const float *rt = p + (size_t)mirror((int64_t)y - 1, h) * s;
-      const float *rm = p + (size_t)y * s;
-      const float *rb = p + (size_t)mirror((int64_t)y + 1, h) * s;
-      for (uint32_t x = 0; x < w; x++) {
-        size_t xl = (size_t)mirror((int64_t)x - 1, w);
-        size_t xr = (size_t)mirror((int64_t)x + 1, w);
-        float side = (rm[xl] + rm[xr]) + (rt[x] + rb[x]);
-        float corner = (rt[xl] + rt[xr]) + (rb[xl] + rb[xr]);
-        tmp[(size_t)y * w + x] = rm[x] * k0 + side * k1 + corner * k2;
+    float k0 = 1.0f / (1.0f + 4.0f * (w1 + w2)), k1 = w1 * k0, k2 = w2 * k0;
+    for (uint32_t y = (uint32_t)i * BAND; y < y1; y++) {
+      const float *m = t->in[c] + (size_t)(y + PAD) * s + PAD;
+      const float *a = m - s, *b = m + s;
+      float *o = t->out[c] + (size_t)y * t->w;
+      for (uint32_t x = 0; x < t->w; x++) {
+        float side = (m[(int64_t)x - 1] + m[x + 1]) + (a[x] + b[x]);
+        float corner = (a[(int64_t)x - 1] + a[x + 1]) +
+                       (b[(int64_t)x - 1] + b[x + 1]);
+        o[x] = m[x] * k0 + side * k1 + corner * k2;
       }
     }
-    for (uint32_t y = 0; y < h; y++)
-      memcpy(p + (size_t)y * s, tmp + (size_t)y * w, w * sizeof(float));
   }
-  free(tmp);
-  return PD_OK;
 }
 
 /* one EPF pass; kind 0 uses 12 neighbours, 1 and 2 use 4 */
-static int epf_pass(jx_vd *v, const float *isig, uint32_t w, uint32_t h,
-                    int kind) {
-  const jx_frame *f = v->f;
-  float cs[3] = {40.0f, 5.0f, 3.5f};
+static void epf_task(void *ctx, int i) {
+  static const int8_t k12[12][2] = {{-2, 0}, {-1, -1}, {-1, 0}, {-1, 1},
+                                    {0, -2}, {0, -1},  {0, 1},  {0, 2},
+                                    {1, -1}, {1, 0},   {1, 1},  {2, 0}};
+  static const int8_t k4[4][2] = {{-1, 0}, {0, -1}, {0, 1}, {1, 0}};
+  filt *t = (filt *)ctx;
+  uint32_t w = t->w;
+  int64_t s = (int64_t)w + 2 * PAD;
+  int nk = t->kind == 0 ? 12 : 4;
+  const int8_t(*kn)[2] = t->kind == 0 ? k12 : k4;
+  uint32_t y1 = (uint32_t)(i + 1) * BAND < t->h ? (uint32_t)(i + 1) * BAND
+                                                : t->h;
+  float *buf = (float *)malloc((size_t)(w + 2) * 8 * sizeof(float));
+  if (!buf) {
+    t->err = PD_ERR_NOMEM;
+    return;
+  }
+  float *d[3], *acc[3], *inv = buf + 6 * (size_t)(w + 2);
+  float *ws = inv + w + 2;
+  for (int k = 0; k < 3; k++) {
+    d[k] = buf + (size_t)k * (w + 2) + 1;
+    acc[k] = buf + (size_t)(3 + k) * (w + 2);
+  }
+  for (uint32_t y = (uint32_t)i * BAND; y < y1; y++) {
+    const float *in[3];
+    for (int c = 0; c < 3; c++) {
+      in[c] = t->in[c] + (int64_t)(y + PAD) * s + PAD;
+      memcpy(acc[c], in[c], w * sizeof(float));
+    }
+    int edge = (y & 7) == 0 || (y & 7) == 7;
+    const float *sg = t->isig + (size_t)(y / 8) * t->bw;
+    for (uint32_t x = 0; x < w; x++) {
+      int e = edge || (x & 7) == 0 || (x & 7) == 7;
+      float is = t->bw ? sg[x / 8] : t->isig[0];
+      /* flat blocks skip the filter: no neighbour gets weight */
+      inv[x] = is < -3.90524291751269967f ? -1e30f : is * (e ? t->bsm : t->sm);
+      ws[x] = 1.0f;
+    }
+    for (int k = 0; k < nk; k++) {
+      int64_t off = kn[k][0] * s + kn[k][1];
+      for (int r = t->kind == 2 ? 1 : 0; r < (t->kind == 2 ? 2 : 3); r++) {
+        const float *a = in[0] + (r - 1) * s, *b = in[1] + (r - 1) * s;
+        const float *e = in[2] + (r - 1) * s;
+        for (int64_t x = -1; x <= (int64_t)w; x++)
+          d[r][x] = __builtin_fabsf(a[x] - a[x + off]) * t->cs[0] +
+                    __builtin_fabsf(b[x] - b[x + off]) * t->cs[1] +
+                    __builtin_fabsf(e[x] - e[x + off]) * t->cs[2];
+      }
+      for (int64_t x = 0; x < (int64_t)w; x++) {
+        float sad = d[1][x];
+        if (t->kind != 2)
+          sad += (d[1][x - 1] + d[1][x + 1]) + (d[0][x] + d[2][x]);
+        float wt = sad * inv[x] + 1.0f;
+        wt = wt > 0 && inv[x] > -1e29f ? wt : 0;
+        acc[0][x] += wt * in[0][x + off];
+        acc[1][x] += wt * in[1][x + off];
+        acc[2][x] += wt * in[2][x + off];
+        ws[x] += wt;
+      }
+    }
+    for (int c = 0; c < 3; c++) {
+      float *o = t->out[c] + (size_t)y * w;
+      for (uint32_t x = 0; x < w; x++) o[x] = acc[c][x] / ws[x];
+    }
+  }
+  free(buf);
+}
+
+int jx_filters(const jx_vd *v, const jx_frame *f, float *const *planes,
+               int threads) {
+  if (!f->gab && !f->epf_iters) return PD_OK;
+  filt t;
+  memset(&t, 0, sizeof(t));
+  t.f = f;
+  t.w = f->cw;
+  t.h = f->ch;
+  t.out = planes;
+  size_t pn = ((size_t)t.w + 2 * PAD) * ((size_t)t.h + 2 * PAD);
+  size_t nb = v ? (size_t)v->bw * v->bh : 1;
+  float *buf = (float *)malloc(3 * pn * sizeof(float));
+  float *isig = (float *)malloc(nb * sizeof(float));
+  if (!buf || !isig) {
+    free(buf);
+    free(isig);
+    return PD_ERR_NOMEM;
+  }
+  for (int c = 0; c < 3; c++) t.in[c] = buf + pn * c;
+  int bands = (int)((t.h + BAND - 1) / BAND);
+  if (f->gab) {
+    for (int c = 0; c < 3; c++) pad_plane(planes[c], t.w, t.h, t.in[c]);
+    pd_parallel_for(bands, threads, gab_task, &t);
+  }
+  t.isig = isig;
+  if (v && f->epf_iters) {
+    float qmul = f->epf_s0 >= 0 && f->epf_qmul > 0 ? f->epf_qmul : 0.46f;
+    float qscale = (float)v->gscale / 65536.0f;
+    t.bw = v->bw;
+    for (size_t i = 0; i < nb; i++) {
+      float sq = qmul / (qscale * (float)v->qf[i] * -1.1715728752538099f);
+      float lut = f->epf_sharp[0] >= 0 ? f->epf_sharp[v->sharp[i]]
+                                       : (float)v->sharp[i] / 7.0f;
+      float sg = sq * lut;
+      if (sg > -1e-4f) sg = -1e-4f;
+      isig[i] = 1.0f / sg;
+    }
+  } else {
+    float sg = f->epf_mod_sigma > 1e-4f ? f->epf_mod_sigma : 1e-4f;
+    isig[0] = -1.1715728752538099f / sg;
+  }
   float s0 = 0.9f, s2 = 6.5f, bm = 2.0f / 3.0f;
-  if (f->epf_chan[0] >= 0)
-    for (int c = 0; c < 3; c++) cs[c] = f->epf_chan[c];
   if (f->epf_s0 >= 0) {
     s0 = f->epf_s0;
     s2 = f->epf_s2;
     bm = f->epf_border;
   }
-  float sm = 1.65f * (kind == 0 ? s0 : kind == 2 ? s2 : 1.0f);
-  float bsm = sm * bm;
-  static const int8_t k12[12][2] = {{-2, 0}, {-1, -1}, {-1, 0}, {-1, 1},
-                                    {0, -2}, {0, -1},  {0, 1},  {0, 2},
-                                    {1, -1}, {1, 0},   {1, 1},  {2, 0}};
-  static const int8_t k4[4][2] = {{-1, 0}, {0, -1}, {0, 1}, {1, 0}};
-  static const int8_t plus[5][2] = {{0, 0}, {-1, 0}, {0, -1}, {0, 1}, {1, 0}};
-  int nk = kind == 0 ? 12 : 4;
-  const int8_t(*kn)[2] = kind == 0 ? k12 : k4;
-  int np = kind == 2 ? 1 : 5;
-  size_t n = (size_t)w * h;
-  float *out = (float *)malloc(3 * n * sizeof(float));
-  if (!out) return PD_ERR_NOMEM;
-  const float *in[3] = {v->px[0], v->px[1], v->px[2]};
-  size_t s = v->pw;
-  for (uint32_t y = 0; y < h; y++) {
-    for (uint32_t x = 0; x < w; x++) {
-      size_t oi = (size_t)y * w + x;
-      float is = isig[(size_t)(y / 8) * v->bw + x / 8];
-      if (is < -3.90524291751269967f) {
-        for (int c = 0; c < 3; c++) out[c * n + oi] = in[c][y * s + x];
-        continue;
-      }
-      int by = (int)(y & 7), bx = (int)(x & 7);
-      float mul = (by == 0 || by == 7 || bx == 0 || bx == 7) ? bsm : sm;
-      float inv = is * mul;
-      float acc[3], wsum = 1.0f;
-      for (int c = 0; c < 3; c++) acc[c] = in[c][y * s + x];
-      for (int k = 0; k < nk; k++) {
-        int64_t ny = (int64_t)y + kn[k][0], nx = (int64_t)x + kn[k][1];
-        float sad = 0;
-        for (int c = 0; c < 3; c++) {
-          float cs_sad = 0;
-          for (int p = 0; p < np; p++) {
-            int64_t ay = mirror((int64_t)y + plus[p][0], h);
-            int64_t ax = mirror((int64_t)x + plus[p][1], w);
-            int64_t by2 = mirror(ny + plus[p][0], h);
-            int64_t bx2 = mirror(nx + plus[p][1], w);
-            float dd = in[c][(size_t)ay * s + (size_t)ax] -
-                       in[c][(size_t)by2 * s + (size_t)bx2];
-            cs_sad += dd < 0 ? -dd : dd;
-          }
-          sad += cs_sad * cs[c];
-        }
-        float wt = sad * inv + 1.0f;
-        if (wt <= 0) continue;
-        int64_t my = mirror(ny, h), mx = mirror(nx, w);
-        for (int c = 0; c < 3; c++)
-          acc[c] += wt * in[c][(size_t)my * s + (size_t)mx];
-        wsum += wt;
-      }
-      for (int c = 0; c < 3; c++) out[c * n + oi] = acc[c] / wsum;
-    }
-  }
+  static const float dcs[3] = {40.0f, 5.0f, 3.5f};
   for (int c = 0; c < 3; c++)
-    for (uint32_t y = 0; y < h; y++)
-      memcpy(v->px[c] + (size_t)y * s, out + c * n + (size_t)y * w,
-             w * sizeof(float));
-  free(out);
-  return PD_OK;
-}
-
-static int epf(jx_vd *v, uint32_t w, uint32_t h) {
-  const jx_frame *f = v->f;
-  size_t nb = (size_t)v->bw * v->bh;
-  float *isig = (float *)malloc(nb * sizeof(float));
-  if (!isig) return PD_ERR_NOMEM;
-  float qmul = f->epf_s0 >= 0 && f->epf_qmul > 0 ? f->epf_qmul : 0.46f;
-  float qscale = (float)v->gscale / 65536.0f;
-  for (size_t i = 0; i < nb; i++) {
-    float sq = qmul / (qscale * (float)v->qf[i] * -1.1715728752538099f);
-    float lut = f->epf_sharp[0] >= 0 ? f->epf_sharp[v->sharp[i]]
-                                     : (float)v->sharp[i] / 7.0f;
-    float sg = sq * lut;
-    if (sg > -1e-4f) sg = -1e-4f;
-    isig[i] = 1.0f / sg;
+    t.cs[c] = f->epf_chan[0] >= 0 ? f->epf_chan[c] : dcs[c];
+  for (int k = f->epf_iters >= 3 ? 0 : 1; f->epf_iters && k < 3; k++) {
+    if (k == 2 && f->epf_iters < 2) break;
+    t.kind = k;
+    t.sm = 1.65f * (k == 0 ? s0 : k == 2 ? s2 : 1.0f);
+    t.bsm = t.sm * bm;
+    for (int c = 0; c < 3; c++) pad_plane(planes[c], t.w, t.h, t.in[c]);
+    pd_parallel_for(bands, threads, epf_task, &t);
   }
-  int err = PD_OK;
-  if (f->epf_iters >= 3) err = epf_pass(v, isig, w, h, 0);
-  if (!err) err = epf_pass(v, isig, w, h, 1);
-  if (!err && f->epf_iters >= 2) err = epf_pass(v, isig, w, h, 2);
+  free(buf);
   free(isig);
-  return err;
+  return t.err;
 }
 
 #define TF_LUT 4096
@@ -1374,6 +1568,8 @@ static void build_tf(const jx_meta *m, float *lut) {
       e = lin > 0 ? pd_pow(lin, (double)m->gamma * 1e-7) : 0;
     } else if (m->tf == 8) {
       e = lin;
+    } else if (m->tf == 17) {
+      e = lin > 0 ? pd_pow(lin, 1 / 2.6) : 0;
     } else if (m->tf == 1) {
       e = lin < 0.018053968510807 ? lin * 4.5
                                   : 1.09929682680944 * pd_pow(lin, 0.45) -
@@ -1396,41 +1592,91 @@ PD_INLINE float apply_tf(const float *lut, float v) {
   return lut[i] + (lut[i + 1] - lut[i]) * fr;
 }
 
-void jx_xyb_to_rgb(const jx_meta *m, float *const *p, size_t n) {
-  float lut[TF_LUT + 1];
-  build_tf(m, lut);
-  float cb[3], mat[9];
-  for (int i = 0; i < 3; i++) cb[i] = (float)cbrt_d(m->obias[i]);
-  float isc = 255.0f / (m->intensity > 0 ? m->intensity : 255.0f);
-  for (int i = 0; i < 9; i++) mat[i] = m->opsin[i] * isc;
-  const float *b = m->obias;
-  for (size_t i = 0; i < n; i++) {
+typedef struct {
+  const jx_meta *m;
+  float *const *p;
+  size_t n;
+  float cb[3], mat[9], lut[TF_LUT + 1];
+} ct_ctx;
+
+enum { CT_RUN = 1 << 16 };
+
+static void xyb_task(void *ctx, int k) {
+  ct_ctx *t = (ct_ctx *)ctx;
+  float *const *p = t->p;
+  const float *b = t->m->obias, *cb = t->cb, *mat = t->mat;
+  size_t end = (size_t)(k + 1) * CT_RUN < t->n ? (size_t)(k + 1) * CT_RUN
+                                               : t->n;
+  for (size_t i = (size_t)k * CT_RUN; i < end; i++) {
     float X = p[0][i], Y = p[1][i], B = p[2][i];
     float l = (Y + X) - cb[0], mm = (Y - X) - cb[1], s = B - cb[2];
     l = l * l * l + b[0];
     mm = mm * mm * mm + b[1];
     s = s * s * s + b[2];
-    float r = mat[0] * l + mat[1] * mm + mat[2] * s;
-    float g = mat[3] * l + mat[4] * mm + mat[5] * s;
-    float bl = mat[6] * l + mat[7] * mm + mat[8] * s;
-    p[0][i] = apply_tf(lut, r);
-    p[1][i] = apply_tf(lut, g);
-    p[2][i] = apply_tf(lut, bl);
+    p[0][i] = apply_tf(t->lut, mat[0] * l + mat[1] * mm + mat[2] * s);
+    p[1][i] = apply_tf(t->lut, mat[3] * l + mat[4] * mm + mat[5] * s);
+    p[2][i] = apply_tf(t->lut, mat[6] * l + mat[7] * mm + mat[8] * s);
   }
 }
 
-int jx_vd_finish(jx_vd *v, float *const *planes, int threads) {
-  (void)threads;
-  const jx_frame *f = v->f;
-  uint32_t w = f->cw, h = f->ch;
-  int err = PD_OK;
-  if (f->gab) err = gaborish(v, w, h);
-  if (!err && f->epf_iters) err = epf(v, w, h);
-  if (err) return err;
-  for (int c = 0; c < 3; c++)
+int jx_to_rgb(const jx_meta *m, const jx_frame *f, float *const *p, size_t n,
+              int threads) {
+  if (f->ycbcr) {
+    for (size_t i = 0; i < n; i++) {
+      float y = p[1][i] + 128.0f / 255, cb = p[0][i], cr = p[2][i];
+      p[0][i] = y + 1.402f * cr;
+      p[1][i] = y - (0.114f * 1.772f / 0.587f) * cb -
+                (0.299f * 1.402f / 0.587f) * cr;
+      p[2][i] = y + 1.772f * cb;
+    }
+    return PD_OK;
+  }
+  if (!m->xyb) return PD_OK;
+  ct_ctx *t = (ct_ctx *)malloc(sizeof(ct_ctx));
+  if (!t) return PD_ERR_NOMEM;
+  t->m = m;
+  t->p = p;
+  t->n = n;
+  build_tf(m, t->lut);
+  for (int i = 0; i < 3; i++) t->cb[i] = (float)cbrt_d(m->obias[i]);
+  float isc = 255.0f / (m->intensity > 0 ? m->intensity : 255.0f);
+  for (int i = 0; i < 9; i++) t->mat[i] = m->opsin[i] * isc;
+  pd_parallel_for((int)((n + CT_RUN - 1) / CT_RUN), threads, xyb_task, t);
+  free(t);
+  return PD_OK;
+}
+
+/* doubles one axis with weights 3/4 and 1/4; stride is unchanged */
+static int chroma_up(float *p, size_t st, uint32_t w, uint32_t h, int vert) {
+  uint32_t n = vert ? h : w, lines = vert ? w : h;
+  size_t a = vert ? st : 1, l = vert ? 1 : st;
+  float *t = (float *)malloc(n * sizeof(float));
+  if (!t) return PD_ERR_NOMEM;
+  for (uint32_t k = 0; k < lines; k++) {
+    float *r = p + k * l;
+    for (uint32_t i = 0; i < n; i++) t[i] = r[i * a];
+    for (uint32_t i = 0; i < n; i++) {
+      float c = t[i] * 0.75f;
+      r[2 * i * a] = c + 0.25f * t[i ? i - 1 : 0];
+      r[(2 * i + 1) * a] = c + 0.25f * t[i + 1 < n ? i + 1 : i];
+    }
+  }
+  free(t);
+  return PD_OK;
+}
+
+int jx_vd_finish(jx_vd *v, float *const *planes) {
+  uint32_t w = v->f->cw, h = v->f->ch;
+  for (int c = 0; c < 3; c++) {
+    uint32_t sw = (w + (1u << v->hs[c]) - 1) >> v->hs[c];
+    uint32_t sh = (h + (1u << v->vs[c]) - 1) >> v->vs[c];
+    int err = PD_OK;
+    if (v->hs[c]) err = chroma_up(v->px[c], v->pw, sw, sh, 0);
+    if (!err && v->vs[c]) err = chroma_up(v->px[c], v->pw, w, sh, 1);
+    if (err) return err;
     for (uint32_t y = 0; y < h; y++)
       memcpy(planes[c] + (size_t)y * w, v->px[c] + (size_t)y * v->pw,
              w * sizeof(float));
-  jx_xyb_to_rgb(v->m, planes, (size_t)w * h);
+  }
   return PD_OK;
 }

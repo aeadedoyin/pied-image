@@ -164,6 +164,7 @@ typedef struct {
   int rel_to_max;
   float opsin[9], obias[3], qbias[4];
   float up2[15], up4[55], up8[210];
+  int has_up8;
   uint8_t *icc;
   size_t icc_len;
 } jx_meta;
@@ -197,6 +198,9 @@ typedef struct {
   uint32_t gdim, gx, gy, ngroups, lgx, lgy, nlf;
 } jx_frame;
 
+int jx_icc_unpack(const uint8_t *enc, size_t n, pd_buf *out);
+int jx_color_setup(jx_meta *m);
+
 typedef struct jx_vd jx_vd;
 int jx_vd_new(jx_vd **v, const jx_meta *m, const jx_frame *f,
               const float *lfq);
@@ -204,10 +208,17 @@ void jx_vd_free(jx_vd *v);
 int jx_vd_lfglobal(jx_vd *v, jx_br *br);
 int jx_vd_lfgroup(jx_vd *v, jx_br *br, uint32_t lg, int part,
                   const jx_tree *gt, const jx_code *gc);
-int jx_vd_hfglobal(jx_vd *v, jx_br *br);
+int jx_vd_hfglobal(jx_vd *v, jx_br *br, const jx_tree *gt, const jx_code *gc);
+/* takes the DC planes from an earlier LF frame */
+int jx_vd_set_lf(jx_vd *v, const float *p, uint32_t w, uint32_t h);
 int jx_vd_group(jx_vd *v, jx_br *br, uint32_t pass, uint32_t g);
-/* writes 3 planes of linear-light or display RGB, cw * ch each */
-int jx_vd_finish(jx_vd *v, float *const *planes, int threads);
+/* writes 3 planes of cw * ch, before filters and color conversion */
+int jx_vd_finish(jx_vd *v, float *const *planes);
+/* gaborish and EPF on 3 planes; vd is NULL for modular frames */
+int jx_filters(const jx_vd *v, const jx_frame *f, float *const *planes,
+               int threads);
+int jx_to_rgb(const jx_meta *m, const jx_frame *f, float *const *p, size_t n,
+              int threads);
 
 #define JX_NOISE 1
 #define JX_PATCHES 2

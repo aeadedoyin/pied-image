@@ -256,7 +256,7 @@ static int cmd_fuzz(int argc, char **argv) {
     }
     size_t len = n;
     int mode = (int)(rnd() % 4);
-    if (mode == 0 || mode == 3) len = 2 + rnd() % (n - 2);
+    if (mode == 0 || mode == 3) len = 3 + rnd() % (n - 3);
     if (mode >= 1) {
       int flips = 1 + (int)(rnd() % 8);
       for (int k = 0; k < flips; k++) {
@@ -348,21 +348,31 @@ static int cmd_suite(int argc, char **argv) {
       fails += oracle(src, args, tag, 1, 0);
     }
   }
-  static const char *lossy[] = {"rose.png",  "coast.png",  "gray8.png",
-                                "rgba.png",  "gray16.png", "granite.png",
-                                "logo.png",  "rock.png",   "sonoma1500.png"};
+  static const char *lossy[] = {
+      "rose.png",    "coast.png", "gray8.png", "rgba.png",      "gray16.png",
+      "granite.png", "logo.png",  "rock.png",  "sonoma1500.png"};
   static const char *modes[] = {
-      "-d 1 -e 3", "-d 1 -e 4", "-d 1 -e 7", "-d 3 -e 7", "-d 8 -e 7",
-      "-d 0.3 -e 8", "-d 1 -e 9", "-d 1 -p", "-d 1 --progressive_dc=1",
-      "-d 1 --epf=3 --gaborish=0", "-d 1 --photon_noise_iso=3200",
-      "-d 20 -e 7", "-d 1 --patches=1 -e 5"};
+      "-d 1 -e 3", "-d 1 -e 7", "-d 3 -e 7", "-d 8 -e 7", "-d 0.3 -e 8",
+      "-d 25 -e 7", "-d 1 -p", "-d 1 --progressive_dc=1",
+      "-d 1 --progressive_dc=2", "-d 1 --epf=3 --gaborish=0",
+      "-d 1 --patches=1 -e 5", "-d 2 -m 1", "-d 1 --resampling=2",
+      "-d 1 --resampling=4", "-d 1 --photon_noise_iso=3200"};
+  int nm = (int)(sizeof(modes) / sizeof(*modes));
   for (size_t i = 0; i < sizeof(lossy) / sizeof(*lossy); i++) {
     snprintf(src, sizeof(src), "%s/%s", dir, lossy[i]);
-    for (size_t k = 0; k < sizeof(modes) / sizeof(*modes); k++) {
+    for (int k = 0; k < nm; k++) {
       snprintf(tag, sizeof(tag), "%.*s_m%d", (int)strcspn(lossy[i], "."),
-               lossy[i], (int)k);
-      fails += oracle(src, modes[k], tag, 0, 50);
+               lossy[i], k);
+      /* the last mode adds grain, which pied leaves out */
+      fails += oracle(src, modes[k], tag, 0, k == nm - 1 ? 38 : 54);
     }
+  }
+  static const char *jpegs[] = {"j444.jpg", "j420.jpg", "j422.jpg",
+                                "j440.jpg", "jgray.jpg"};
+  for (size_t i = 0; i < sizeof(jpegs) / sizeof(*jpegs); i++) {
+    snprintf(src, sizeof(src), "%s/%s", dir, jpegs[i]);
+    snprintf(tag, sizeof(tag), "jpeg%d", (int)i);
+    fails += oracle(src, "", tag, 0, 54);
   }
   printf("suite: %d failures\n", fails);
   return fails ? 1 : 0;
