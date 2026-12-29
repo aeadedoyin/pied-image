@@ -1,9 +1,12 @@
 # build output
 build/
+prebuilds/
 *.o
 *.a
 *.node
 *.dSYM/
+target/
+Cargo.lock
 
 # local corpora and scratch
 bench/data/

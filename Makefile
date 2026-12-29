@@ -35,9 +35,14 @@ build/pied.node: build/obj/napi.o $(LIB_OBJ)
 
 test: all
 	node test/js.test.js
-	@command -v bun >/dev/null && bun test/js.test.js || true
+	node test/render.test.js
+	@if command -v bun >/dev/null; then \
+	  bun test/js.test.js && bun test/render.test.js; fi
+
+test-rust:
+	cargo test
 
 clean:
 	rm -rf build
 
-.PHONY: all test clean
+.PHONY: all test test-rust clean

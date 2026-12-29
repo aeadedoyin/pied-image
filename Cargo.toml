@@ -1,0 +1,25 @@
+[package]
+name = "pied-image"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+description = "Zero-dependency image codec, resizer and compositor"
+license = "MIT"
+repository = "https://github.com/aeadedoyin/pied-image"
+keywords = ["image", "resize", "webp", "avif", "jpeg"]
+categories = ["multimedia::images"]
+build = "rust/build.rs"
+links = "pied"
+include = ["src/**", "rust/**", "LICENSE", "README.md"]
+
+[lib]
+name = "pied"
+path = "rust/lib.rs"
+
+[[test]]
+name = "pied"
+path = "rust/tests/pied.rs"
+
+[[example]]
+name = "resize"
+path = "rust/examples/resize.rs"
