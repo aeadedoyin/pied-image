@@ -42,7 +42,7 @@ uint32_t jx_u32(jx_br *br, const uint32_t *d) {
   uint32_t s = jx_bits(br, 2);
   uint32_t v = d[s];
   if (v >> 31) {
-    int n = (int)((v >> 24) & 31);
+    int n = (int)((v >> 24) & 63);
     return (v & 0xFFFFFF) + jx_bits(br, n);
   }
   return v;
@@ -84,8 +84,6 @@ float jx_f16(jx_br *br, int *err) {
   }
   return (v >> 15) ? -f : f;
 }
-
-#define JX_BO(n, o) (0x80000000u | (uint32_t)(n) << 24 | (uint32_t)(o))
 
 uint32_t jx_enum(jx_br *br) {
   static const uint32_t d[4] = {0, 1, JX_BO(4, 2), JX_BO(6, 18)};
@@ -427,8 +425,8 @@ done:
   return err;
 }
 
-static int read_ctx_map(jx_br *br, uint32_t n, uint8_t *map, uint32_t *ncl,
-                        int nested) {
+int jx_ctx_map_read(jx_br *br, uint32_t n, uint8_t *map, uint32_t *ncl,
+                    int nested) {
   int err = PD_OK;
   if (jx_bits(br, 1)) {
     int b = (int)jx_bits(br, 2);
@@ -497,7 +495,7 @@ int jx_code_read(jx_br *br, uint32_t nctx, jx_code *c, int nested) {
   if (!c->map) return PD_ERR_NOMEM;
   c->nclust = 1;
   if (nctx > 1 &&
-      (err = read_ctx_map(br, nctx, c->map, &c->nclust, nested)))
+      (err = jx_ctx_map_read(br, nctx, c->map, &c->nclust, nested)))
     goto fail;
   c->prefix = (int)jx_bits(br, 1);
   c->log_alpha = c->prefix ? 15 : 5 + (int)jx_bits(br, 2);
@@ -662,51 +660,52 @@ uint32_t jx_dec_uint(jx_dec *d, jx_br *br, uint32_t ctx) {
   return r;
 }
 
-int jx_read_perm(jx_br *br, uint32_t size, uint32_t skip, uint32_t *perm) {
-  jx_code c;
-  jx_dec d;
-  int err = jx_code_read(br, 8, &c, 0);
-  if (err) return err;
-  if ((err = jx_dec_init(&d, &c, br))) goto out;
-#define PCTX(x) ((x) == 0 ? 0u : (uint32_t)(jx_ceillog2((x) + 1) < 7 \
-                    ? jx_ceillog2((x) + 1) : 7))
-  uint32_t end = jx_dec_uint(&d, br, PCTX(size));
-  if (end > size - skip) {
-    err = PD_ERR_CORRUPT;
-    goto out;
-  }
+static uint32_t perm_ctx(uint32_t x) {
+  uint32_t c = (uint32_t)jx_ceillog2(x + 1);
+  return c < 7 ? c : 7;
+}
+
+int jx_perm_dec(jx_dec *d, jx_br *br, uint32_t size, uint32_t skip,
+                uint32_t *perm) {
+  int err = PD_OK;
+  uint32_t end = jx_dec_uint(d, br, perm_ctx(size));
+  if (end > size - skip) return PD_ERR_CORRUPT;
   uint32_t *lehmer = (uint32_t *)calloc(size ? size : 1, sizeof(uint32_t));
-  if (!lehmer) {
+  uint32_t *tmp = (uint32_t *)malloc((size ? size : 1) * sizeof(uint32_t));
+  if (!lehmer || !tmp) {
     err = PD_ERR_NOMEM;
     goto out;
   }
   uint32_t prev = 0;
   for (uint32_t i = skip; i < skip + end; i++) {
-    lehmer[i] = jx_dec_uint(&d, br, PCTX(prev));
+    lehmer[i] = jx_dec_uint(d, br, perm_ctx(prev));
     prev = lehmer[i];
-    if (lehmer[i] >= size - i) err = PD_ERR_CORRUPT;
-    if (err || jx_br_bad(br)) break;
-  }
-#undef PCTX
-  if (!err) err = jx_dec_end(&d);
-  if (!err) {
-    uint32_t *tmp = (uint32_t *)malloc((size ? size : 1) * sizeof(uint32_t));
-    if (!tmp) {
-      err = PD_ERR_NOMEM;
-    } else {
-      for (uint32_t i = 0; i < size; i++) tmp[i] = i;
-      uint32_t left = size;
-      for (uint32_t i = 0; i < size; i++) {
-        uint32_t k = lehmer[i];
-        perm[i] = tmp[k];
-        memmove(tmp + k, tmp + k + 1, (left - k - 1) * sizeof(uint32_t));
-        left--;
-      }
-      free(tmp);
+    if (lehmer[i] >= size - i || d->err || jx_br_bad(br)) {
+      err = PD_ERR_CORRUPT;
+      goto out;
     }
   }
-  free(lehmer);
+  for (uint32_t i = 0; i < size; i++) tmp[i] = i;
+  for (uint32_t i = 0, left = size; i < size; i++, left--) {
+    uint32_t k = lehmer[i];
+    perm[i] = tmp[k];
+    memmove(tmp + k, tmp + k + 1, (left - k - 1) * sizeof(uint32_t));
+  }
 out:
+  free(lehmer);
+  free(tmp);
+  return err;
+}
+
+int jx_read_perm(jx_br *br, uint32_t size, uint32_t skip, uint32_t *perm) {
+  jx_code c;
+  jx_dec d;
+  int err = jx_code_read(br, 8, &c, 0);
+  if (err) return err;
+  if (!(err = jx_dec_init(&d, &c, br))) {
+    err = jx_perm_dec(&d, br, size, skip, perm);
+    if (!err) err = jx_dec_end(&d);
+  }
   jx_dec_free(&d);
   jx_code_free(&c);
   return err;

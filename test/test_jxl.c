@@ -348,6 +348,22 @@ static int cmd_suite(int argc, char **argv) {
       fails += oracle(src, args, tag, 1, 0);
     }
   }
+  static const char *lossy[] = {"rose.png",  "coast.png",  "gray8.png",
+                                "rgba.png",  "gray16.png", "granite.png",
+                                "logo.png",  "rock.png",   "sonoma1500.png"};
+  static const char *modes[] = {
+      "-d 1 -e 3", "-d 1 -e 4", "-d 1 -e 7", "-d 3 -e 7", "-d 8 -e 7",
+      "-d 0.3 -e 8", "-d 1 -e 9", "-d 1 -p", "-d 1 --progressive_dc=1",
+      "-d 1 --epf=3 --gaborish=0", "-d 1 --photon_noise_iso=3200",
+      "-d 20 -e 7", "-d 1 --patches=1 -e 5"};
+  for (size_t i = 0; i < sizeof(lossy) / sizeof(*lossy); i++) {
+    snprintf(src, sizeof(src), "%s/%s", dir, lossy[i]);
+    for (size_t k = 0; k < sizeof(modes) / sizeof(*modes); k++) {
+      snprintf(tag, sizeof(tag), "%.*s_m%d", (int)strcspn(lossy[i], "."),
+               lossy[i], (int)k);
+      fails += oracle(src, modes[k], tag, 0, 50);
+    }
+  }
   printf("suite: %d failures\n", fails);
   return fails ? 1 : 0;
 }

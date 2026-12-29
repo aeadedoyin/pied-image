@@ -83,6 +83,11 @@ void jx_dec_free(jx_dec *d);
 uint32_t jx_dec_uint(jx_dec *d, jx_br *br, uint32_t ctx);
 int jx_dec_end(jx_dec *d);
 int jx_read_perm(jx_br *br, uint32_t size, uint32_t skip, uint32_t *perm);
+int jx_perm_dec(jx_dec *d, jx_br *br, uint32_t size, uint32_t skip,
+                uint32_t *perm);
+int jx_ctx_map_read(jx_br *br, uint32_t n, uint8_t *map, uint32_t *ncl,
+                    int nested);
+#define JX_BO(n, o) (0x80000000u | (uint32_t)(n) << 24 | (uint32_t)(o))
 
 /* modular images */
 typedef struct {
