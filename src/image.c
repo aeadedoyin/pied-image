@@ -316,3 +316,35 @@ double pd_pow(double x, double y) {
   if (x <= 0) return x == 0 ? 0 : 1;
   return pd_exp2(y * pd_log2(x));
 }
+
+double pd_sqrt(double x) { return x > 0 ? __builtin_sqrt(x) : 0; }
+
+double pd_sin(double x) {
+  const double tau = 6.283185307179586;
+  double k = x / tau;
+  if (!(k > -1e9 && k < 1e9)) return 0;
+  x -= tau * (double)(int64_t)(k < 0 ? k - 0.5 : k + 0.5);
+  if (x > tau / 4) x = tau / 2 - x;
+  if (x < -tau / 4) x = -tau / 2 - x;
+  double t = 1;
+  for (int i = 21; i >= 3; i -= 2) t = 1 - x * x * t / (i * (i - 1));
+  return x * t;
+}
+
+double pd_cos(double x) { return pd_sin(x + 1.5707963267948966); }
+
+double pd_atan2(double y, double x) {
+  if (x == 0 && y == 0) return 0;
+  double ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
+  int swap = ay > ax;
+  double t = swap ? ax / ay : ay / ax;
+  /* two half-angle steps bring t below 0.2 so the series converges */
+  t = t / (1 + pd_sqrt(1 + t * t));
+  t = t / (1 + pd_sqrt(1 + t * t));
+  double s = 0;
+  for (int i = 23; i >= 1; i -= 2) s = 1.0 / i - t * t * s;
+  double a = 4 * t * s;
+  if (swap) a = 1.5707963267948966 - a;
+  if (x < 0) a = 3.141592653589793 - a;
+  return y < 0 ? -a : a;
+}
