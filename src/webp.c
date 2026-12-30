@@ -4995,12 +4995,17 @@ static int quant_blk(const int16_t *in, int first, const vqm *Q, int t,
 }
 
 /* ---- token cost / statistics / writing share one walker ---- */
-/* per type/band/ctx: eob, not-eob, zero, then level classes (see g_lidx),
- * then the full cost of each level from 0 to CT_LEVELS, sign included */
-#define CT_LEVELS 18
-#define CT_FULL 13
-#define CT_N 32
-typedef float vctab[4][8][3][CT_N];
+/* Whole 1/256 bits, so sums may be regrouped. A block cannot
+ * end after a zero, which makes CT_RUN levels cheaper. */
+#define CT_LEVELS 20
+/* the last three are classes, whose extra bits are in g_lextra */
+#define CT_SPAN (CT_LEVELS + 4)
+#define CT_END 0
+#define CT_OPEN 1
+#define CT_RUN (CT_OPEN + CT_SPAN)
+#define CT_N (CT_RUN + CT_SPAN)
+#define COST_BIT (1.f / 256)
+typedef uint16_t vctab[4][8][3][CT_N];
 
 typedef struct {
   int op; /* 0 cost, 1 statistics, 2 write */
@@ -5016,6 +5021,9 @@ typedef struct {
 #define LMAX 2048
 static uint8_t g_lidx[LMAX + 1];
 static float g_lfix[LMAX + 1];
+static uint16_t g_lextra[LMAX + 1];
+
+static uint16_t to_cost(float bits) { return (uint16_t)(bits * 256 + 0.5f); }
 
 static void init_level_tabs(void) {
   for (int v = 1; v <= LMAX; v++) {
@@ -5039,12 +5047,8 @@ static void init_level_tabs(void) {
     }
     g_lidx[v] = (uint8_t)idx;
     g_lfix[v] = fx;
+    g_lextra[v] = to_cost(fx);
   }
-}
-
-PD_INLINE float level_cost(const float *t, int v) {
-  int vi = v > LMAX ? LMAX : v;
-  return t[3 + g_lidx[vi]] + g_lfix[vi] + g_bitc[128][0];
 }
 
 static void venc_costs(const uint8_t (*prob)[8][3][11], vctab *ct) {
@@ -5052,47 +5056,53 @@ static void venc_costs(const uint8_t (*prob)[8][3][11], vctab *ct) {
     for (int b = 0; b < 8; b++)
       for (int c = 0; c < 3; c++) {
         const uint8_t *p = prob[t][b][c];
-        float *o = (*ct)[t][b][c];
+        uint16_t *o = (*ct)[t][b][c];
+        float lv[10];
 #define B(k, bit) g_bitc[p[k]][bit]
         float big = B(1, 1) + B(2, 1);
-        o[0] = B(0, 0);
-        o[1] = B(0, 1);
-        o[2] = B(1, 0);
-        o[3] = B(1, 1) + B(2, 0);
-        o[4] = big + B(3, 0) + B(4, 0);
-        o[5] = big + B(3, 0) + B(4, 1) + B(5, 0);
-        o[6] = big + B(3, 0) + B(4, 1) + B(5, 1);
-        o[7] = big + B(3, 1) + B(6, 0) + B(7, 0);
-        o[8] = big + B(3, 1) + B(6, 0) + B(7, 1);
+        lv[0] = B(1, 1) + B(2, 0);
+        lv[1] = big + B(3, 0) + B(4, 0);
+        lv[2] = big + B(3, 0) + B(4, 1) + B(5, 0);
+        lv[3] = big + B(3, 0) + B(4, 1) + B(5, 1);
+        lv[4] = big + B(3, 1) + B(6, 0) + B(7, 0);
+        lv[5] = big + B(3, 1) + B(6, 0) + B(7, 1);
         for (int cat = 0; cat < 4; cat++)
-          o[9 + cat] = big + B(3, 1) + B(6, 1) + B(8, cat >> 1) +
-                       B(9 + (cat >> 1), cat & 1);
+          lv[6 + cat] = big + B(3, 1) + B(6, 1) + B(8, cat >> 1) +
+                        B(9 + (cat >> 1), cat & 1);
+        o[CT_END] = to_cost(B(0, 0));
+        for (int v = 0; v < CT_SPAN; v++) {
+          float f = v > CT_LEVELS ? lv[v - CT_LEVELS + 6] + 1
+                    : v           ? lv[g_lidx[v]] + g_lfix[v] + 1
+                                  : B(1, 0);
+          o[CT_RUN + v] = to_cost(f);
+          o[CT_OPEN + v] = to_cost(B(0, 1) + f);
+        }
 #undef B
-        o[CT_FULL] = o[2];
-        for (int v = 1; v <= CT_LEVELS; v++)
-          o[CT_FULL + v] = level_cost(o, v);
       }
 }
 
-/* No branch on whether a level is zero: guessing it wrong costs the CPU more
- * than the sums do. in_run: a zero came before n, so the block cannot end. */
-PD_INLINE float tok_tail(const float (*ct)[3][CT_N], const float *t, int n,
-                         int in_run, const int16_t *lev, int last, float cost) {
-  for (; n <= last; n++) {
-    int v = lev[n] < 0 ? -lev[n] : lev[n];
-    cost += in_run ? 0.0f : t[1];
-    cost += v <= CT_LEVELS ? t[CT_FULL + v] : level_cost(t, v);
-    in_run = !v;
-    t = ct[kBands[n + 1]][v > 2 ? 2 : v];
-  }
-  return last < 15 ? cost + t[0] : cost;
+PD_INLINE int level_cost(const uint16_t *t, int v) {
+  if (v <= CT_LEVELS) return t[v];
+  v = v > LMAX ? LMAX : v;
+  return t[CT_LEVELS - 6 + g_lidx[v]] + g_lextra[v];
 }
 
-static float tok_cost(const float (*ct)[3][CT_N], int ctx, const int16_t *lev,
-                      int first, int last) {
-  const float *t = ct[kBands[first]][ctx];
-  if (last < first) return t[0];
-  return tok_tail(ct, t, first, 0, lev, last, 0);
+/* No branch on whether a level is zero: that is a coin toss, and guessing it
+ * wrong costs the CPU more than the sums do. */
+PD_INLINE int tok_cost(const uint16_t (*ct)[3][CT_N], int ctx,
+                       const int16_t *lev, int first, int last) {
+  const uint16_t *t = ct[kBands[first]][ctx];
+  if (last < first) return t[CT_END];
+  int cost = 0;
+  t += CT_OPEN;
+  for (int n = first; n < last; n++) {
+    int v = lev[n] < 0 ? -lev[n] : lev[n], c = v > 2 ? 2 : v;
+    cost += level_cost(t, v);
+    t = ct[kBands[n + 1]][c] + (v ? CT_OPEN : CT_RUN);
+  }
+  int v = lev[last] < 0 ? -lev[last] : lev[last];
+  cost += level_cost(t, v);
+  return last < 15 ? cost + ct[kBands[last + 1]][v > 1 ? 2 : 1][CT_END] : cost;
 }
 
 PD_INLINE void tput(tsink *s, const uint8_t *p, int k, int bit) {
@@ -5115,7 +5125,8 @@ PD_INLINE void tfix(tsink *s, int pr, int bit) {
 static void tok_block(tsink *s, int type, int ctx, const int16_t *lev,
                       int first, int last) {
   if (s->op == 0 && s->ct) {
-    s->cost += tok_cost((*s->ct)[type], ctx, lev, first, last);
+    s->cost += COST_BIT *
+               (float)tok_cost((*s->ct)[type], ctx, lev, first, last);
     return;
   }
   const uint8_t(*prob)[3][11] = s->prob[type];
@@ -5187,62 +5198,60 @@ static int rd_requant(const int16_t *coef, int first, const vqm *Q, int t0,
                       int type, int ctx, float lam, float dsc, const tsink *ts0,
                       int16_t *lev, int16_t *deq, int last) {
   if (last < first) return last;
-  const float(*ct)[3][CT_N] = (*ts0->ct)[type];
+  const uint16_t(*ct)[3][CT_N] = (*ts0->ct)[type];
   /* before[n]: cost ahead of level n, coded with row[n].
    * ended[n]: cost of the block were n its last level. */
-  float before[16], ended[16], cur = 0;
-  const float *row[16], *t = ct[kBands[first]][ctx];
-  const float none = t[0];
-  int prev[16], pn = -1;
+  int before[16], ended[16], prev[16], pn = -1, sum = 0;
+  const uint16_t *row[16], *t = ct[kBands[first]][ctx] + CT_OPEN;
+  const int none = ct[kBands[first]][ctx][CT_END];
   for (int n = first; n <= last; n++) {
-    if (n == first || lev[n - 1]) cur += t[1];
-    before[n] = cur;
+    int v = lev[n] < 0 ? -lev[n] : lev[n], c = v > 2 ? 2 : v;
+    before[n] = sum;
     row[n] = t;
-    if (!lev[n]) {
-      cur += t[2];
-      if (n < 15) t = ct[kBands[n + 1]][0];
-      continue;
-    }
     prev[n] = pn;
-    pn = n;
-    int v = lev[n] < 0 ? -lev[n] : lev[n];
-    cur += v <= CT_LEVELS ? t[CT_FULL + v] : level_cost(t, v);
-    if (n < 15) t = ct[kBands[n + 1]][v == 1 ? 1 : 2];
-    ended[n] = n < 15 ? cur + t[0] : cur;
+    sum += level_cost(t, v);
+    const uint16_t(*next)[CT_N] = ct[kBands[n + 1]];
+    ended[n] = n < 15 ? sum + next[c][CT_END] : sum;
+    if (v) pn = n;
+    t = next[c] + (v ? CT_OPEN : CT_RUN);
   }
-  cur = ended[last];
+  /* rest[c]: cost of what follows level n when that level has class c */
+  int rest[3] = {0, 0, 0};
+  if (last < 15)
+    for (int c = 1; c < 3; c++) rest[c] = ct[kBands[last + 1]][c][CT_END];
   for (int n = last; n >= first; n--) {
-    if (!lev[n]) continue;
-    int j = kZigzag[n], q = Q->q[t0][n > 0], c = coef[j];
-    int l = lev[n] < 0 ? -lev[n] : lev[n], sg = lev[n] < 0 ? -1 : 1;
-    int nl = sg * (l - 1);
-    float e0 = (float)(c - lev[n] * q), e1 = (float)(c - nl * q);
-    float dd = (e1 * e1 - e0 * e0) * dsc;
-    int nlast = l == 1 && n == last ? prev[n] : last;
-    float cost;
-    if (l == 1) {
-      if (n == last)
-        cost = nlast < 0 ? none : ended[nlast];
+    int l = lev[n] < 0 ? -lev[n] : lev[n];
+    if (l) {
+      int j = kZigzag[n], q = Q->q[t0][n > 0], c = coef[j];
+      int nl = lev[n] < 0 ? lev[n] + 1 : lev[n] - 1, tail = n == last;
+      float e0 = (float)(c - lev[n] * q), e1 = (float)(c - nl * q);
+      float dd = (e1 * e1 - e0 * e0) * dsc;
+      int cur = before[n] + level_cost(row[n], l) + rest[l > 2 ? 2 : l];
+      int cost;
+      if (l == 1 && tail)
+        cost = prev[n] < 0 ? none : ended[prev[n]];
       else
-        cost = tok_tail(ct, ct[kBands[n + 1]][0], n + 1, 1, lev, last,
-                        before[n] + row[n][2]);
-    } else {
-      cost = before[n] + (l - 1 <= CT_LEVELS ? row[n][CT_FULL + l - 1]
-                                             : level_cost(row[n], l - 1));
-      if (n < 15) {
-        const float *next = ct[kBands[n + 1]][l == 2 ? 1 : 2];
-        cost = n == last ? cost + next[0]
-                         : tok_tail(ct, next, n + 1, 0, lev, last, cost);
+        cost = before[n] + level_cost(row[n], l - 1) + rest[l > 3 ? 2 : l - 1];
+      if (dd + 0.5f * lam * COST_BIT * (float)(cost - cur) < 0) {
+        lev[n] = (int16_t)nl;
+        deq[j] = (int16_t)(nl * q);
+        l--;
+        if (!l && tail) {
+          last = prev[n];
+          if (last < 0) return -1;
+          for (int k = 1; k < 3; k++) rest[k] = ct[kBands[last + 1]][k][CT_END];
+          n = last + 1;
+          continue;
+        }
       }
     }
-    if (dd + 0.5f * lam * (cost - cur) < 0) {
-      cur = cost;
-      lev[n] = (int16_t)nl;
-      deq[j] = (int16_t)(nl * q);
-      last = nlast < 0 ? first - 1 : nlast;
-    }
+    int after = rest[l > 2 ? 2 : l];
+    const uint16_t(*here)[CT_N] = ct[kBands[n]];
+    rest[0] = level_cost(here[0] + CT_RUN, l) + after;
+    rest[1] = level_cost(here[1] + CT_OPEN, l) + after;
+    rest[2] = level_cost(here[2] + CT_OPEN, l) + after;
   }
-  return last < first ? -1 : last;
+  return last;
 }
 
 typedef struct {
@@ -5534,7 +5543,7 @@ static void enc_mb(venc *E, int mbx, int mby, uint8_t *lnz, uint8_t *il) {
       int16_t bcoef[16], bdq[16];
       const float *bits = g_bmbits[tm[bx]][lm[by]];
       const int ctx = tz[bx] + lz[by];
-      const float (*ct)[3][CT_N] = E->ct[3];
+      const uint16_t(*ct)[3][CT_N] = E->ct[3];
       for (int mi = 0; mi < E->i4modes; mi++) {
         int m = kI4Order[mi];
         if (Q->lam4 * bits[m] >= bj) continue;
@@ -5552,7 +5561,8 @@ static void enc_mb(venc *E, int mbx, int mby, uint8_t *lnz, uint8_t *il) {
           for (int y = 0; y < 4; y++) memcpy(rec + y * BPS, dst + y * BPS, 4);
         float d = (float)sse_blk(src, ys, rec, BPS, 4, 4);
         if (d + Q->lam4 * bits[m] >= bj) continue;
-        float rate = bits[m] + tok_cost(ct, ctx, lev, 0, last);
+        float rate =
+            bits[m] + COST_BIT * (float)tok_cost(ct, ctx, lev, 0, last);
         float jj = d + Q->lam4 * rate;
         if (jj < bj) {
           bj = jj;
@@ -5577,7 +5587,8 @@ static void enc_mb(venc *E, int mbx, int mby, uint8_t *lnz, uint8_t *il) {
           for (int y = 0; y < 4; y++)
             memcpy(brec + y * BPS, bpred + y * BPS, 4);
         float d = (float)sse_blk(src, ys, brec, BPS, 4, 4);
-        float rate = bits[bmode] + tok_cost(ct, ctx, lev4[n], 0, last);
+        float rate = bits[bmode] +
+                     COST_BIT * (float)tok_cost(ct, ctx, lev4[n], 0, last);
         bj = d + Q->lam4 * rate;
       }
       for (int y = 0; y < 4; y++) memcpy(dst + y * BPS, brec + y * BPS, 4);
