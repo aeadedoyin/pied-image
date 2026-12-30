@@ -5508,10 +5508,40 @@ static void enc_mb(venc *E, int mbx, int mby, uint8_t *lnz, uint8_t *il) {
 
 typedef struct {
   venc *E;
+  pthread_mutex_t mu;
+  pthread_cond_t moved;
+  int waiting;
 } vrow_ctx;
 
+/* Spinning is right for a moment only: on a busy machine the row above may
+ * not be running at all, and the spin is what keeps it off the CPU. */
+#define ROW_SPINS 200
+/* A sleeper asks for a lead, or it would sleep again after each block. */
+#define ROW_LEAD 8
+
+static void row_wait(vrow_ctx *c, const int *prog, int need, int mbw) {
+  for (int i = 0; i < ROW_SPINS; i++)
+    if (__atomic_load_n(prog, __ATOMIC_ACQUIRE) >= need) return;
+  need = need + ROW_LEAD < mbw ? need + ROW_LEAD : mbw;
+  pthread_mutex_lock(&c->mu);
+  __atomic_add_fetch(&c->waiting, 1, __ATOMIC_SEQ_CST);
+  while (__atomic_load_n(prog, __ATOMIC_SEQ_CST) < need)
+    pthread_cond_wait(&c->moved, &c->mu);
+  __atomic_sub_fetch(&c->waiting, 1, __ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(&c->mu);
+}
+
+static void row_moved(vrow_ctx *c, int *prog, int done) {
+  __atomic_store_n(prog, done, __ATOMIC_SEQ_CST);
+  if (!__atomic_load_n(&c->waiting, __ATOMIC_SEQ_CST)) return;
+  pthread_mutex_lock(&c->mu);
+  pthread_cond_broadcast(&c->moved);
+  pthread_mutex_unlock(&c->mu);
+}
+
 static void enc_row(void *ctx, int row) {
-  venc *E = ((vrow_ctx *)ctx)->E;
+  vrow_ctx *c = (vrow_ctx *)ctx;
+  venc *E = c->E;
   uint8_t lnz[9], il[4];
   memset(lnz, 0, sizeof(lnz));
   memset(il, M_DC, sizeof(il));
@@ -5519,11 +5549,10 @@ static void enc_row(void *ctx, int row) {
   for (int x = 0; x < E->mbw; x++) {
     if (row > E->py0) {
       int need = x + 2 < E->mbw ? x + 2 : E->mbw;
-      while (__atomic_load_n(&E->prog[row - 1], __ATOMIC_ACQUIRE) < need) {
-      }
+      row_wait(c, &E->prog[row - 1], need, E->mbw);
     }
     enc_mb(E, x, row, lnz, il);
-    __atomic_store_n(&E->prog[row], x + 1, __ATOMIC_RELEASE);
+    row_moved(c, &E->prog[row], x + 1);
   }
 }
 
@@ -5532,8 +5561,12 @@ static void venc_pass(venc *E) {
   memset(E->tnz, 0, (size_t)E->mbw * 9);
   memset(E->it, M_DC, (size_t)E->mbw * 4);
   for (int r = 0; r < E->mbh; r++) E->prog[r] = 0;
-  vrow_ctx c = {E};
+  vrow_ctx c = {.E = E,
+                .mu = PTHREAD_MUTEX_INITIALIZER,
+                .moved = PTHREAD_COND_INITIALIZER};
   pd_parallel_for(E->py1 - E->py0, E->threads, enc_row, &c);
+  pthread_cond_destroy(&c.moved);
+  pthread_mutex_destroy(&c.mu);
 }
 
 /* Counts token decisions of the whole frame under the current contexts. */
