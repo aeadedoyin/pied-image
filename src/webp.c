@@ -4744,6 +4744,7 @@ static void bm_paths(int i, int depth, uint8_t *nodes, uint8_t *bits) {
 }
 
 static void init_level_tabs(void);
+static void init_bmode_bits(void);
 
 static void init_vp8_tabs(void) {
   for (int p = 0; p < 256; p++) {
@@ -4754,6 +4755,7 @@ static void init_vp8_tabs(void) {
   uint8_t nodes[9], bits[9];
   bm_paths(0, 0, nodes, bits);
   init_level_tabs();
+  init_bmode_bits();
 }
 static pthread_once_t g_vonce = PTHREAD_ONCE_INIT;
 
@@ -4786,11 +4788,14 @@ static void vbw_put(vbw *e, int prob, int bit) {
   } else {
     e->range = split;
   }
-  while (e->range < 128) {
-    e->range <<= 1;
-    if (e->bottom & (1u << 31)) vbw_carry(e);
-    e->bottom <<= 1;
-    if (!--e->bit_count) {
+  int shift = __builtin_clz(e->range) - 24;
+  e->range <<= shift;
+  while (shift) {
+    int k = shift < e->bit_count ? shift : e->bit_count;
+    if (e->bottom >> (32 - k)) vbw_carry(e);
+    e->bottom <<= k;
+    shift -= k;
+    if (!(e->bit_count -= k)) {
       if (pd_buf_u8(e->b, (uint8_t)(e->bottom >> 24))) e->err = 1;
       e->bottom &= (1u << 24) - 1;
       e->bit_count = 8;
@@ -4821,24 +4826,95 @@ static void vbw_flush(vbw *e) {
 }
 
 /* ---- transforms (inverse ones are the decoder's) ---- */
+typedef int32_t v4i __attribute__((vector_size(16)));
+typedef int16_t v8s __attribute__((vector_size(16)));
+typedef uint16_t v8u __attribute__((vector_size(16)));
+typedef int32_t v8i __attribute__((vector_size(32)));
+typedef uint32_t v8w __attribute__((vector_size(32)));
+typedef uint8_t v4b __attribute__((vector_size(4)));
+typedef uint8_t v8b __attribute__((vector_size(8)));
+
+#if defined(__clang__) || __GNUC__ >= 12
+#define SHUF4(a, b, ...) __builtin_shufflevector(a, b, __VA_ARGS__)
+#define SHUF8(a, b, ...) __builtin_shufflevector(a, b, __VA_ARGS__)
+#else
+#define SHUF4(a, b, ...) __builtin_shuffle(a, b, (v4i){__VA_ARGS__})
+#define SHUF8(a, b, ...) __builtin_shuffle(a, b, (v8s){__VA_ARGS__})
+#endif
+
+/* the low halves of eight 32-bit lanes */
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define LOW16 0, 2, 4, 6, 8, 10, 12, 14
+#else
+#define LOW16 1, 3, 5, 7, 9, 11, 13, 15
+#endif
+
+#define TRANSPOSE4(r)                       \
+  do {                                      \
+    v4i t0 = SHUF4(r[0], r[1], 0, 4, 1, 5); \
+    v4i t1 = SHUF4(r[2], r[3], 0, 4, 1, 5); \
+    v4i t2 = SHUF4(r[0], r[1], 2, 6, 3, 7); \
+    v4i t3 = SHUF4(r[2], r[3], 2, 6, 3, 7); \
+    r[0] = SHUF4(t0, t1, 0, 1, 4, 5);       \
+    r[1] = SHUF4(t0, t1, 2, 3, 6, 7);       \
+    r[2] = SHUF4(t2, t3, 0, 1, 4, 5);       \
+    r[3] = SHUF4(t2, t3, 2, 3, 6, 7);       \
+  } while (0)
+
+PD_INLINE v4i ld4(const uint8_t *p) {
+  v4b b;
+  memcpy(&b, p, 4);
+  return __builtin_convertvector(b, v4i);
+}
+
 static void fdct4(const uint8_t *src, int ss, const uint8_t *ref, int16_t *out) {
-  int tmp[16];
-  for (int i = 0; i < 4; i++) {
-    const uint8_t *s = src + i * ss, *r = ref + i * BPS;
-    int d0 = s[0] - r[0], d1 = s[1] - r[1], d2 = s[2] - r[2], d3 = s[3] - r[3];
-    int a0 = d0 + d3, a1 = d1 + d2, a2 = d1 - d2, a3 = d0 - d3;
-    tmp[i * 4 + 0] = (a0 + a1) * 8;
-    tmp[i * 4 + 1] = (a2 * 2217 + a3 * 5352 + 1812) >> 9;
-    tmp[i * 4 + 2] = (a0 - a1) * 8;
-    tmp[i * 4 + 3] = (a3 * 2217 - a2 * 5352 + 937) >> 9;
+  v4i r[4];
+  for (int i = 0; i < 4; i++) r[i] = ld4(src + i * ss) - ld4(ref + i * BPS);
+  TRANSPOSE4(r);
+  v4i a0 = r[0] + r[3], a1 = r[1] + r[2], a2 = r[1] - r[2], a3 = r[0] - r[3];
+  r[0] = (a0 + a1) * 8;
+  r[1] = (a2 * 2217 + a3 * 5352 + 1812) >> 9;
+  r[2] = (a0 - a1) * 8;
+  r[3] = (a3 * 2217 - a2 * 5352 + 937) >> 9;
+  TRANSPOSE4(r);
+  a0 = r[0] + r[3], a1 = r[1] + r[2], a2 = r[1] - r[2], a3 = r[0] - r[3];
+  r[0] = (a0 + a1 + 7) >> 4;
+  /* a true lane is -1, hence the minus */
+  r[1] = ((a2 * 2217 + a3 * 5352 + 12000) >> 16) - (v4i)(a3 != 0);
+  r[2] = (a0 - a1 + 7) >> 4;
+  r[3] = (a3 * 2217 - a2 * 5352 + 51000) >> 16;
+  /* whole vectors: quant_blk() reads them back at once */
+  v8s o[2] = {SHUF8((v8s)r[0], (v8s)r[1], LOW16),
+              SHUF8((v8s)r[2], (v8s)r[3], LOW16)};
+  memcpy(out, o, 32);
+}
+
+/* idct_add() in 32 bits, which the encoder's own coefficients never exceed. */
+static void idct_enc(const int16_t *in, const uint8_t *ref, uint8_t *dst) {
+#define M1(a) (((a) * 20091 >> 16) + (a))
+#define M2(a) ((a) * 35468 >> 16)
+  v4i r[4];
+  for (int i = 0; i < 4; i++)
+    r[i] = (v4i){in[i * 4], in[i * 4 + 1], in[i * 4 + 2], in[i * 4 + 3]};
+  for (int pass = 0; pass < 2; pass++) {
+    v4i dc = pass ? r[0] + 4 : r[0];
+    v4i a = dc + r[2], b = dc - r[2];
+    v4i c = M2(r[1]) - M1(r[3]), d = M1(r[1]) + M2(r[3]);
+    r[0] = a + d;
+    r[1] = b + c;
+    r[2] = b - c;
+    r[3] = a - d;
+    TRANSPOSE4(r);
   }
+#undef M1
+#undef M2
   for (int i = 0; i < 4; i++) {
-    int a0 = tmp[i] + tmp[12 + i], a1 = tmp[4 + i] + tmp[8 + i];
-    int a2 = tmp[4 + i] - tmp[8 + i], a3 = tmp[i] - tmp[12 + i];
-    out[i] = (int16_t)((a0 + a1 + 7) >> 4);
-    out[4 + i] = (int16_t)(((a2 * 2217 + a3 * 5352 + 12000) >> 16) + (a3 != 0));
-    out[8 + i] = (int16_t)((a0 - a1 + 7) >> 4);
-    out[12 + i] = (int16_t)((a3 * 2217 - a2 * 5352 + 51000) >> 16);
+    v4i v = ld4(ref + i * BPS) + (r[i] >> 3);
+    v &= ~(v >> 31);
+    v4i over = v > 255;
+    v = (v & ~over) | (over & 255);
+    v4b o = __builtin_convertvector(v, v4b);
+    memcpy(dst + i * BPS, &o, 4);
   }
 }
 
@@ -4868,34 +4944,62 @@ typedef struct {
   int bias[3][2];
   float lam16, lam4, lamuv;
   int qi;
+  /* the same steps laid out per raster coefficient */
+  uint16_t vbias[3][16];
+  uint32_t viq[3][16];
+  int16_t vq[3][16];
 } vqm;
 
 /* Quantizes raster coefficients into zigzag levels and dequantized raster
  * values; returns the last non-zero zigzag index or -1. */
 static int quant_blk(const int16_t *in, int first, const vqm *Q, int t,
                      int16_t *lev, int16_t *deq) {
-  int last = -1;
-  for (int n = 0; n < first; n++) lev[n] = 0;
-  for (int n = first; n < 16; n++) {
-    int j = kZigzag[n], k = n > 0;
-    int c = in[j], a = c < 0 ? -c : c;
-    int l = (int)(((uint32_t)(a + Q->bias[t][k]) * (uint32_t)Q->iq[t][k]) >> 16);
-    if (l > 2047) l = 2047;
-    if (l) {
-      last = n;
-      lev[n] = (int16_t)(c < 0 ? -l : l);
-      deq[j] = (int16_t)(lev[n] * Q->q[t][k]);
-    } else {
-      lev[n] = 0;
-      deq[j] = 0;
-    }
+  v8s r[2];
+  for (int k = 0; k < 2; k++) {
+    v8s c, q;
+    v8u bias;
+    v8w iq;
+    memcpy(&c, in + k * 8, 16);
+    memcpy(&q, Q->vq[t] + k * 8, 16);
+    memcpy(&bias, Q->vbias[t] + k * 8, 16);
+    memcpy(&iq, Q->viq[t] + k * 8, 32);
+    v8s neg = c >> 15;
+    v8u a = (v8u)((c ^ neg) - neg) + bias;
+    v8w m = __builtin_convertvector(a, v8w) * iq >> 16;
+    v8s l = __builtin_convertvector(m, v8s);
+    v8s over = l > 2047;
+    l = (l & ~over) | (over & 2047);
+    l = (l ^ neg) - neg;
+    if (!k) l &= (v8s){(int16_t)-!first, -1, -1, -1, -1, -1, -1, -1};
+    r[k] = l;
+    l *= q;
+    memcpy(deq + k * 8, &l, 16);
   }
-  return last;
+  v8s z0 = SHUF8(r[0], r[1], 0, 1, 4, 8, 5, 2, 3, 6);
+  v8s z1 = SHUF8(r[0], r[1], 9, 12, 13, 10, 7, 11, 14, 15);
+  memcpy(lev, &z0, 16);
+  memcpy(lev + 8, &z1, 16);
+  /* one byte per level; the arithmetic avoids branches nobody can predict */
+  v8b n0 = __builtin_convertvector(z0 != 0, v8b);
+  v8b n1 = __builtin_convertvector(z1 != 0, v8b);
+  uint64_t w0, w1;
+  memcpy(&w0, &n0, 8);
+  memcpy(&w1, &n1, 8);
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+  w0 = __builtin_bswap64(w0);
+  w1 = __builtin_bswap64(w1);
+#endif
+  int base = w1 ? 15 : 7;
+  uint64_t w = w1 ? w1 : w0;
+  return w ? base - (__builtin_clzll(w) >> 3) : -1;
 }
 
 /* ---- token cost / statistics / writing share one walker ---- */
-/* per type/band/ctx: eob, not-eob, zero, then level classes (see g_lidx) */
-#define CT_N 13
+/* per type/band/ctx: eob, not-eob, zero, then level classes (see g_lidx),
+ * then the full cost of each level from 0 to CT_LEVELS, sign included */
+#define CT_LEVELS 18
+#define CT_FULL 13
+#define CT_N 32
 typedef float vctab[4][8][3][CT_N];
 
 typedef struct {
@@ -4908,6 +5012,7 @@ typedef struct {
   const vctab *ct;
 } tsink;
 
+#define NO_LIMIT 3e38f
 #define LMAX 2048
 static uint8_t g_lidx[LMAX + 1];
 static float g_lfix[LMAX + 1];
@@ -4937,6 +5042,11 @@ static void init_level_tabs(void) {
   }
 }
 
+PD_INLINE float level_cost(const float *t, int v) {
+  int vi = v > LMAX ? LMAX : v;
+  return t[3 + g_lidx[vi]] + g_lfix[vi] + g_bitc[128][0];
+}
+
 static void venc_costs(const uint8_t (*prob)[8][3][11], vctab *ct) {
   for (int t = 0; t < 4; t++)
     for (int b = 0; b < 8; b++)
@@ -4958,30 +5068,31 @@ static void venc_costs(const uint8_t (*prob)[8][3][11], vctab *ct) {
           o[9 + cat] = big + B(3, 1) + B(6, 1) + B(8, cat >> 1) +
                        B(9 + (cat >> 1), cat & 1);
 #undef B
+        o[CT_FULL] = o[2];
+        for (int v = 1; v <= CT_LEVELS; v++)
+          o[CT_FULL + v] = level_cost(o, v);
       }
+}
+
+/* No branch on whether a level is zero: guessing it wrong costs the CPU more
+ * than the sums do. in_run: a zero came before n, so the block cannot end. */
+PD_INLINE float tok_tail(const float (*ct)[3][CT_N], const float *t, int n,
+                         int in_run, const int16_t *lev, int last, float cost) {
+  for (; n <= last; n++) {
+    int v = lev[n] < 0 ? -lev[n] : lev[n];
+    cost += in_run ? 0.0f : t[1];
+    cost += v <= CT_LEVELS ? t[CT_FULL + v] : level_cost(t, v);
+    in_run = !v;
+    t = ct[kBands[n + 1]][v > 2 ? 2 : v];
+  }
+  return last < 15 ? cost + t[0] : cost;
 }
 
 static float tok_cost(const float (*ct)[3][CT_N], int ctx, const int16_t *lev,
                       int first, int last) {
-  int n = first;
-  const float *t = ct[kBands[n]][ctx];
-  if (last < n) return t[0];
-  float cost = 0;
-  for (;;) {
-    cost += t[1];
-    while (lev[n] == 0) {
-      cost += t[2];
-      n++;
-      t = ct[kBands[n]][0];
-    }
-    int v = lev[n] < 0 ? -lev[n] : lev[n];
-    int vi = v > LMAX ? LMAX : v;
-    cost += t[3 + g_lidx[vi]] + g_lfix[vi] + g_bitc[128][lev[n] < 0];
-    n++;
-    if (n == 16) return cost;
-    t = ct[kBands[n]][v == 1 ? 1 : 2];
-    if (n > last) return cost + t[0];
-  }
+  const float *t = ct[kBands[first]][ctx];
+  if (last < first) return t[0];
+  return tok_tail(ct, t, first, 0, lev, last, 0);
 }
 
 PD_INLINE void tput(tsink *s, const uint8_t *p, int k, int bit) {
@@ -5072,36 +5183,66 @@ static void tok_block(tsink *s, int type, int ctx, const int16_t *lev,
 /* Greedy rate-distortion pass over a quantized block: shrinks levels one
  * step at a time, from the tail, while distortion + lambda/2 * rate drops.
  * dsc maps squared coefficient error to pixel SSE. */
-static int rd_requant(const int16_t *coef, int first, const vqm *Q, int t,
+static int rd_requant(const int16_t *coef, int first, const vqm *Q, int t0,
                       int type, int ctx, float lam, float dsc, const tsink *ts0,
                       int16_t *lev, int16_t *deq, int last) {
-  tsink ts = *ts0;
-  ts.op = 0;
-  ts.cost = 0;
-  tok_block(&ts, type, ctx, lev, first, last);
-  float cur = ts.cost;
+  if (last < first) return last;
+  const float(*ct)[3][CT_N] = (*ts0->ct)[type];
+  /* before[n]: cost ahead of level n, coded with row[n].
+   * ended[n]: cost of the block were n its last level. */
+  float before[16], ended[16], cur = 0;
+  const float *row[16], *t = ct[kBands[first]][ctx];
+  const float none = t[0];
+  int prev[16], pn = -1;
+  for (int n = first; n <= last; n++) {
+    if (n == first || lev[n - 1]) cur += t[1];
+    before[n] = cur;
+    row[n] = t;
+    if (!lev[n]) {
+      cur += t[2];
+      if (n < 15) t = ct[kBands[n + 1]][0];
+      continue;
+    }
+    prev[n] = pn;
+    pn = n;
+    int v = lev[n] < 0 ? -lev[n] : lev[n];
+    cur += v <= CT_LEVELS ? t[CT_FULL + v] : level_cost(t, v);
+    if (n < 15) t = ct[kBands[n + 1]][v == 1 ? 1 : 2];
+    ended[n] = n < 15 ? cur + t[0] : cur;
+  }
+  cur = ended[last];
   for (int n = last; n >= first; n--) {
     if (!lev[n]) continue;
-    int j = kZigzag[n], q = Q->q[t][n > 0], c = coef[j];
+    int j = kZigzag[n], q = Q->q[t0][n > 0], c = coef[j];
     int l = lev[n] < 0 ? -lev[n] : lev[n], sg = lev[n] < 0 ? -1 : 1;
     int nl = sg * (l - 1);
     float e0 = (float)(c - lev[n] * q), e1 = (float)(c - nl * q);
     float dd = (e1 * e1 - e0 * e0) * dsc;
-    int16_t save = lev[n];
-    lev[n] = (int16_t)nl;
-    int nlast = last;
-    while (nlast >= first && !lev[nlast]) nlast--;
-    ts.cost = 0;
-    tok_block(&ts, type, ctx, lev, first, nlast);
-    if (dd + 0.5f * lam * (ts.cost - cur) < 0) {
-      cur = ts.cost;
-      deq[j] = (int16_t)(nl * q);
-      last = nlast;
+    int nlast = l == 1 && n == last ? prev[n] : last;
+    float cost;
+    if (l == 1) {
+      if (n == last)
+        cost = nlast < 0 ? none : ended[nlast];
+      else
+        cost = tok_tail(ct, ct[kBands[n + 1]][0], n + 1, 1, lev, last,
+                        before[n] + row[n][2]);
     } else {
-      lev[n] = save;
+      cost = before[n] + (l - 1 <= CT_LEVELS ? row[n][CT_FULL + l - 1]
+                                             : level_cost(row[n], l - 1));
+      if (n < 15) {
+        const float *next = ct[kBands[n + 1]][l == 2 ? 1 : 2];
+        cost = n == last ? cost + next[0]
+                         : tok_tail(ct, next, n + 1, 0, lev, last, cost);
+      }
+    }
+    if (dd + 0.5f * lam * (cost - cur) < 0) {
+      cur = cost;
+      lev[n] = (int16_t)nl;
+      deq[j] = (int16_t)(nl * q);
+      last = nlast < 0 ? first - 1 : nlast;
     }
   }
-  return last;
+  return last < first ? -1 : last;
 }
 
 typedef struct {
@@ -5154,15 +5295,30 @@ typedef struct {
   int flv[4];
 } venc;
 
+/* w is 4, 8 or 16 */
 PD_INLINE int sse_blk(const uint8_t *a, size_t as, const uint8_t *b, int bs,
                       int w, int h) {
-  int s = 0;
-  for (int y = 0; y < h; y++)
-    for (int x = 0; x < w; x++) {
-      int d = a[y * as + x] - b[y * bs + x];
+  if (w == 4) {
+    v4i s = {0};
+    for (int y = 0; y < h; y++) {
+      v4i d = ld4(a + y * as) - ld4(b + y * bs);
       s += d * d;
     }
-  return s;
+    return s[0] + s[1] + s[2] + s[3];
+  }
+  v8i s = {0};
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x += 8) {
+      v8b p, q;
+      memcpy(&p, a + y * as + x, 8);
+      memcpy(&q, b + y * bs + x, 8);
+      v8s d = __builtin_convertvector(p, v8s) - __builtin_convertvector(q, v8s);
+      v8i e = __builtin_convertvector(d, v8i);
+      s += e * e;
+    }
+  int t = 0;
+  for (int k = 0; k < 8; k++) t += s[k];
+  return t;
 }
 
 PD_INLINE float ymode_bits(int m) {
@@ -5183,7 +5339,7 @@ PD_INLINE float uvmode_bits(int m) {
   }
 }
 
-PD_INLINE float bmode_bits(int top, int left, int m) {
+static float bmode_sum(int top, int left, int m) {
   const uint8_t *pr = kf_bmode_probs + (top * 10 + left) * 9;
   float c = 0;
   for (int i = 0; i < g_bm_len[m]; i++)
@@ -5191,15 +5347,23 @@ PD_INLINE float bmode_bits(int top, int left, int m) {
   return c;
 }
 
+static float g_bmbits[10][10][10];
+
+static void init_bmode_bits(void) {
+  for (int t = 0; t < 10; t++)
+    for (int l = 0; l < 10; l++)
+      for (int m = 0; m < 10; m++) g_bmbits[t][l][m] = bmode_sum(t, l, m);
+}
+
 static const uint8_t kI4Order[10] = {M_DC, M_TM, M_VE, M_HE, M_LD,
                                      M_RD, M_VR, M_VL, M_HD, M_HU};
 
-/* Codes the 16x16 prediction in p0 (reconstructed in place); returns the
- * rate-distortion cost and the token levels. */
+/* Codes the 16x16 prediction in p0 in place and returns its RD cost, or
+ * NO_LIMIT as soon as the rate alone reaches best. */
 static float i16_eval(const vqm *Q, const tsink *ts0, const uint8_t *sY,
                       size_t ys, uint8_t *p0, const uint8_t *tnz,
-                      const uint8_t *lnz, int m, int rdq, int16_t (*lev)[16],
-                      int8_t *last) {
+                      const uint8_t *lnz, int m, int rdq, float best,
+                      int16_t (*lev)[16], int8_t *last) {
   tsink ts = *ts0;
   int16_t coef[256], dc[16], y2[16], deq2[16], rec[256];
   for (int b = 0; b < 16; b++) {
@@ -5231,12 +5395,6 @@ static float i16_eval(const vqm *Q, const tsink *ts0, const uint8_t *sY,
       dq[0] = rec[b * 16];
       memcpy(rec + b * 16, dq, sizeof(dq));
     }
-  for (int b = 0; b < 16; b++) {
-    int any = 0;
-    for (int k = 0; k < 16; k++) any |= rec[b * 16 + k];
-    if (any) idct_add(rec + b * 16, p0 + (b >> 2) * 4 * BPS + (b & 3) * 4);
-  }
-  float d = (float)sse_blk(sY, ys, p0, BPS, 16, 16);
   memcpy(tz, tnz, 9);
   memcpy(lz, lnz, 9);
   ts.op = 0;
@@ -5247,15 +5405,24 @@ static float i16_eval(const vqm *Q, const tsink *ts0, const uint8_t *sY,
       int b = y * 4 + x;
       tok_block(&ts, 0, tz[x] + lz[y], lev[b], 1, last[b]);
       tz[x] = lz[y] = last[b] >= 1;
+      if (Q->lam16 * ts.cost >= best) return NO_LIMIT;
     }
+  for (int b = 0; b < 16; b++) {
+    uint64_t any[4];
+    memcpy(any, rec + b * 16, 32);
+    uint8_t *p = p0 + (b >> 2) * 4 * BPS + (b & 3) * 4;
+    if (any[0] | any[1] | any[2] | any[3]) idct_enc(rec + b * 16, p, p);
+  }
+  float d = (float)sse_blk(sY, ys, p0, BPS, 16, 16);
   return d + Q->lam16 * ts.cost;
 }
 
 static float uv_eval(const vqm *Q, const tsink *ts0, const uint8_t *sU,
                      const uint8_t *sV, size_t uvs, uint8_t *pu, uint8_t *pv,
                      const uint8_t *tnz, const uint8_t *lnz, int m, int rdq,
-                     int16_t (*lev)[16], int8_t *last) {
+                     float best, int16_t (*lev)[16], int8_t *last) {
   tsink ts = *ts0;
+  int16_t rec[8][16];
   uint8_t tz[9], lz[9];
   memcpy(tz, tnz, 9);
   memcpy(lz, lnz, 9);
@@ -5268,19 +5435,23 @@ static float uv_eval(const vqm *Q, const tsink *ts0, const uint8_t *sU,
         uint8_t *p = ch ? pv : pu;
         const uint8_t *sp = ch ? sV : sU;
         int ti = 4 + ch * 2 + x, li = 4 + ch * 2 + y;
-        int16_t coef[16], dq[16];
+        int16_t coef[16], *dq = rec[b];
         fdct4(sp + y * 4 * uvs + x * 4, (int)uvs, p + y * 4 * BPS + x * 4, coef);
         int l = quant_blk(coef, 0, Q, 2, lev[b], dq);
         if (rdq)
           l = rd_requant(coef, 0, Q, 2, 2, tz[ti] + lz[li], Q->lamuv, 0.25f,
                          &ts, lev[b], dq, l);
         last[b] = (int8_t)l;
-        if (l >= 0) idct_add(dq, p + y * 4 * BPS + x * 4);
         ts.cost = 0;
         tok_block(&ts, 2, tz[ti] + lz[li], lev[b], 0, l);
         rate += ts.cost;
         tz[ti] = lz[li] = l >= 0;
+        if (Q->lamuv * rate >= best) return NO_LIMIT;
       }
+  for (int b = 0; b < 8; b++) {
+    uint8_t *p = (b & 4 ? pv : pu) + (b >> 1 & 1) * 4 * BPS + (b & 1) * 4;
+    if (last[b] >= 0) idct_enc(rec[b], p, p);
+  }
   float d = (float)(sse_blk(sU, uvs, pu, BPS, 8, 8) +
                     sse_blk(sV, uvs, pv, BPS, 8, 8));
   return d + Q->lamuv * rate;
@@ -5307,34 +5478,33 @@ static void enc_mb(venc *E, int mbx, int mby, uint8_t *lnz, uint8_t *il) {
   ts.pbase = &E->prob[0][0][0][0];
   ts.ct = &E->ct;
 
-  uint8_t best16[16 * BPS];
-  int16_t blev[25][16];
-  int8_t blast[25];
-  float j16 = 3e38f;
+  /* Copying the winner costs 512 bytes a mode; swapping pointers is free. */
+  uint8_t ytry[17 * BPS], ybest[17 * BPS];
+  memcpy(ytry, ybuf, sizeof(ytry));
+  memcpy(ybest, ybuf, sizeof(ybest));
+  uint8_t *best16 = ybest + BPS + 8, *try16 = ytry + BPS + 8;
+  int16_t levs[2][25][16], (*blev)[16] = levs[0], (*tlev)[16] = levs[1];
+  int8_t lasts[2][25], *blast = lasts[0], *tlast = lasts[1];
+  float j16 = NO_LIMIT;
   int m16 = M_DC;
-  for (int m = 0; m < 4; m++) {
-    uint8_t wb[17 * BPS];
-    memcpy(wb, ybuf, sizeof(wb));
-    pred_big(wb + BPS + 8, 16, m, mby > 0, mbx > 0);
-    int16_t lev[25][16];
-    int8_t last[25];
-    float jj = i16_eval(Q, &ts, sY, ys, wb + BPS + 8, tnz, lnz, m, 0, lev, last);
-    if (jj < j16) {
+  for (int m = 0; m < 4 + E->rdq; m++) {
+    int mm = m < 4 ? m : m16;
+    pred_big(try16, 16, mm, mby > 0, mbx > 0);
+    float jj = i16_eval(Q, &ts, sY, ys, try16, tnz, lnz, mm, m == 4,
+                        m == 4 ? NO_LIMIT : j16, tlev, tlast);
+    if (jj < j16 || m == 4) {
       j16 = jj;
-      m16 = m;
-      for (int y = 0; y < 16; y++)
-        memcpy(best16 + y * BPS, wb + BPS + 8 + y * BPS, 16);
-      memcpy(blev, lev, sizeof(lev));
-      memcpy(blast, last, sizeof(last));
+      m16 = mm;
+      uint8_t *p = best16;
+      best16 = try16;
+      try16 = p;
+      int16_t(*l)[16] = blev;
+      blev = tlev;
+      tlev = l;
+      int8_t *e = blast;
+      blast = tlast;
+      tlast = e;
     }
-  }
-  if (E->rdq) {
-    uint8_t wb[17 * BPS];
-    memcpy(wb, ybuf, sizeof(wb));
-    pred_big(wb + BPS + 8, 16, m16, mby > 0, mbx > 0);
-    j16 = i16_eval(Q, &ts, sY, ys, wb + BPS + 8, tnz, lnz, m16, 1, blev, blast);
-    for (int y = 0; y < 16; y++)
-      memcpy(best16 + y * BPS, wb + BPS + 8 + y * BPS, 16);
   }
 
   int is4 = 0;
@@ -5360,47 +5530,55 @@ static void enc_mb(venc *E, int mbx, int mby, uint8_t *lnz, uint8_t *il) {
       const uint8_t *src = sY + by * 4 * ys + bx * 4;
       float bj = 3e38f;
       int bmode = M_DC;
-      uint8_t brec[4 * BPS];
+      uint8_t brec[4 * BPS], bpred[4 * BPS];
+      int16_t bcoef[16], bdq[16];
+      const float *bits = g_bmbits[tm[bx]][lm[by]];
+      const int ctx = tz[bx] + lz[by];
+      const float (*ct)[3][CT_N] = E->ct[3];
       for (int mi = 0; mi < E->i4modes; mi++) {
         int m = kI4Order[mi];
+        if (Q->lam4 * bits[m] >= bj) continue;
         pred4(dst, m);
         int16_t coef[16], lev[16], dq[16];
         fdct4(src, (int)ys, dst, coef);
         int last = quant_blk(coef, 0, Q, 0, lev, dq);
         if (i4rd)
-          last = rd_requant(coef, 0, Q, 0, 3, tz[bx] + lz[by], Q->lam4, 0.25f,
-                            &ts, lev, dq, last);
+          last = rd_requant(coef, 0, Q, 0, 3, ctx, Q->lam4, 0.25f, &ts, lev, dq,
+                            last);
         uint8_t rec[4 * BPS];
-        for (int y = 0; y < 4; y++) memcpy(rec + y * BPS, dst + y * BPS, 4);
-        if (last >= 0) idct_add(dq, rec);
+        if (last >= 0)
+          idct_enc(dq, dst, rec);
+        else
+          for (int y = 0; y < 4; y++) memcpy(rec + y * BPS, dst + y * BPS, 4);
         float d = (float)sse_blk(src, ys, rec, BPS, 4, 4);
-        ts.op = 0;
-        ts.cost = bmode_bits(tm[bx], lm[by], m);
-        tok_block(&ts, 3, tz[bx] + lz[by], lev, 0, last);
-        float jj = d + Q->lam4 * ts.cost;
+        if (d + Q->lam4 * bits[m] >= bj) continue;
+        float rate = bits[m] + tok_cost(ct, ctx, lev, 0, last);
+        float jj = d + Q->lam4 * rate;
         if (jj < bj) {
           bj = jj;
           bmode = m;
-          memcpy(brec, rec, sizeof(rec));
+          for (int y = 0; y < 4; y++) {
+            memcpy(brec + y * BPS, rec + y * BPS, 4);
+            memcpy(bpred + y * BPS, dst + y * BPS, 4);
+          }
           memcpy(lev4[n], lev, sizeof(lev));
+          memcpy(bcoef, coef, sizeof(coef));
+          memcpy(bdq, dq, sizeof(dq));
           last4[n] = (int8_t)last;
         }
       }
-      if (E->rdq && !i4rd) {
-        pred4(dst, bmode);
-        int16_t coef[16], dq[16];
-        fdct4(src, (int)ys, dst, coef);
-        int last = quant_blk(coef, 0, Q, 0, lev4[n], dq);
-        last = rd_requant(coef, 0, Q, 0, 3, tz[bx] + lz[by], Q->lam4, 0.25f,
-                          &ts, lev4[n], dq, last);
+      if (E->rdq && !i4rd && last4[n] >= 0) {
+        int last = rd_requant(bcoef, 0, Q, 0, 3, ctx, Q->lam4, 0.25f, &ts,
+                              lev4[n], bdq, last4[n]);
         last4[n] = (int8_t)last;
-        for (int y = 0; y < 4; y++) memcpy(brec + y * BPS, dst + y * BPS, 4);
-        if (last >= 0) idct_add(dq, brec);
+        if (last >= 0)
+          idct_enc(bdq, bpred, brec);
+        else
+          for (int y = 0; y < 4; y++)
+            memcpy(brec + y * BPS, bpred + y * BPS, 4);
         float d = (float)sse_blk(src, ys, brec, BPS, 4, 4);
-        ts.op = 0;
-        ts.cost = bmode_bits(tm[bx], lm[by], bmode);
-        tok_block(&ts, 3, tz[bx] + lz[by], lev4[n], 0, last);
-        bj = d + Q->lam4 * ts.cost;
+        float rate = bits[bmode] + tok_cost(ct, ctx, lev4[n], 0, last);
+        bj = d + Q->lam4 * rate;
       }
       for (int y = 0; y < 4; y++) memcpy(dst + y * BPS, brec + y * BPS, 4);
       j4 += bj;
@@ -5413,28 +5591,29 @@ static void enc_mb(venc *E, int mbx, int mby, uint8_t *lnz, uint8_t *il) {
 
   float juv = 3e38f;
   int muv = M_DC;
-  uint8_t bu[8 * BPS], bv[8 * BPS];
+  uint8_t uv[2][2][9 * BPS];
+  for (int k = 0; k < 2; k++) {
+    memcpy(uv[k][0], ubuf, sizeof(ubuf));
+    memcpy(uv[k][1], vbuf, sizeof(vbuf));
+  }
+  uint8_t(*buv)[9 * BPS] = uv[0], (*tuv)[9 * BPS] = uv[1];
   int16_t uvlev[8][16];
   int8_t uvlast[8];
   for (int m = 0; m < 4 + E->rdq; m++) {
     int mm = m < 4 ? m : muv;
-    uint8_t wu[9 * BPS], wv[9 * BPS];
-    memcpy(wu, ubuf, sizeof(wu));
-    memcpy(wv, vbuf, sizeof(wv));
-    uint8_t *pu = wu + BPS + 8, *pv = wv + BPS + 8;
+    uint8_t *pu = tuv[0] + BPS + 8, *pv = tuv[1] + BPS + 8;
     pred_big(pu, 8, mm, mby > 0, mbx > 0);
     pred_big(pv, 8, mm, mby > 0, mbx > 0);
     int16_t lev[8][16];
     int8_t last[8];
-    float jj = uv_eval(Q, &ts, sU, sV, uvs, pu, pv, tnz, lnz, mm, m == 4, lev,
-                       last);
+    float jj = uv_eval(Q, &ts, sU, sV, uvs, pu, pv, tnz, lnz, mm, m == 4,
+                       m == 4 ? NO_LIMIT : juv, lev, last);
     if (jj < juv || m == 4) {
       juv = jj;
       muv = mm;
-      for (int y = 0; y < 8; y++) {
-        memcpy(bu + y * BPS, pu + y * BPS, 8);
-        memcpy(bv + y * BPS, pv + y * BPS, 8);
-      }
+      uint8_t(*p)[9 * BPS] = buv;
+      buv = tuv;
+      tuv = p;
       memcpy(uvlev, lev, sizeof(lev));
       memcpy(uvlast, last, sizeof(last));
     }
@@ -5482,8 +5661,8 @@ static void enc_mb(venc *E, int mbx, int mby, uint8_t *lnz, uint8_t *il) {
     }
   }
   for (int y = 0; y < 8; y++) {
-    memcpy(rU + y * uvs, bu + y * BPS, 8);
-    memcpy(rV + y * uvs, bv + y * BPS, 8);
+    memcpy(rU + y * uvs, buv[0] + BPS + 8 + y * BPS, 8);
+    memcpy(rV + y * uvs, buv[1] + BPS + 8 + y * BPS, 8);
   }
   for (int b = 0; b < 8; b++) {
     memcpy(mb->lev[16 + b], uvlev[b], sizeof(uvlev[b]));
@@ -5518,6 +5697,8 @@ typedef struct {
 #define ROW_SPINS 200
 /* A sleeper asks for a lead, or it would sleep again after each block. */
 #define ROW_LEAD 8
+/* Rows trail each other, so a narrow picture has no work for many threads. */
+#define BLOCKS_PER_THREAD 12
 
 static void row_wait(vrow_ctx *c, const int *prog, int need, int mbw) {
   for (int i = 0; i < ROW_SPINS; i++)
@@ -5564,7 +5745,9 @@ static void venc_pass(venc *E) {
   vrow_ctx c = {.E = E,
                 .mu = PTHREAD_MUTEX_INITIALIZER,
                 .moved = PTHREAD_COND_INITIALIZER};
-  pd_parallel_for(E->py1 - E->py0, E->threads, enc_row, &c);
+  int threads = E->threads > 0 ? E->threads : pd_cpu_count();
+  int room = E->mbw / BLOCKS_PER_THREAD + 1;
+  pd_parallel_for(E->py1 - E->py0, threads < room ? threads : room, enc_row, &c);
   pthread_cond_destroy(&c.moved);
   pthread_mutex_destroy(&c.mu);
 }
@@ -5762,6 +5945,12 @@ static void venc_setq(vqm *Q, int qi) {
     for (int k = 0; k < 2; k++) {
       Q->iq[t][k] = (1 << 16) / Q->q[t][k];
       Q->bias[t][k] = (Q->q[t][k] * kb[k]) >> 8;
+    }
+  for (int t = 0; t < 3; t++)
+    for (int j = 0; j < 16; j++) {
+      Q->vbias[t][j] = (uint16_t)Q->bias[t][j > 0];
+      Q->viq[t][j] = (uint32_t)Q->iq[t][j > 0];
+      Q->vq[t][j] = (int16_t)Q->q[t][j > 0];
     }
   float qa = (float)Q->q[0][1];
   Q->lam16 = Q->lam4 = 0.02f * qa * qa;
@@ -6010,33 +6199,90 @@ typedef struct {
   int band;
 } vsuv;
 
+/* Plain loops the compiler can vectorize; gcc needs -O3 to do it. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define PD_LOOPS __attribute__((optimize("O3")))
+#else
+#define PD_LOOPS
+#endif
+
+/* One chroma row upsampled exactly as ups_pair() does. */
+PD_LOOPS static void ups_row(const uint8_t *restrict t, const uint8_t *restrict c,
+                             uint8_t *restrict o, int w) {
+  int last = (w - 1) >> 1;
+  o[0] = (uint8_t)((3 * t[0] + c[0] + 2) >> 2);
+  for (int x = 0; x < last; x++) {
+    int a = t[x] + t[x + 1] + c[x] + c[x + 1] + 8;
+    int d12 = (a + 2 * (t[x + 1] + c[x])) >> 3;
+    int d03 = (a + 2 * (t[x] + c[x + 1])) >> 3;
+    o[2 * x + 1] = (uint8_t)((d12 + t[x]) >> 1);
+    o[2 * x + 2] = (uint8_t)((d03 + t[x + 1]) >> 1);
+  }
+  if (!(w & 1)) o[w - 1] = (uint8_t)((3 * t[last] + c[last] + 2) >> 2);
+}
+
+/* What the decoder will be off by, per pixel, for a row of the source. */
+PD_LOOPS static void rgb_error(const uint32_t *restrict src,
+                               const uint8_t *restrict y,
+                               const uint8_t *restrict u,
+                               const uint8_t *restrict v, int *restrict er,
+                               int *restrict eg, int *restrict eb, int w) {
+  for (int x = 0; x < w; x++) {
+    int yy = (y[x] * 19077) >> 8;
+    int r = (yy + ((v[x] * 26149) >> 8) - 14234) >> 6;
+    int g = (yy - ((u[x] * 6419) >> 8) - ((v[x] * 13320) >> 8) + 8708) >> 6;
+    int b = (yy + ((u[x] * 33050) >> 8) - 17685) >> 6;
+    r = r < 0 ? 0 : r > 255 ? 255 : r;
+    g = g < 0 ? 0 : g > 255 ? 255 : g;
+    b = b < 0 ? 0 : b > 255 ? 255 : b;
+    er[x] = (int)((src[x] >> 16) & 255) - r;
+    eg[x] = (int)((src[x] >> 8) & 255) - g;
+    eb[x] = (int)(src[x] & 255) - b;
+  }
+}
+
+PD_LOOPS static void uv_error(const int *restrict er, const int *restrict eg,
+                              const int *restrict eb, int *restrict eu,
+                              int *restrict ev, int n) {
+  for (int i = 0; i < n; i++) {
+    int r = er[2 * i] + er[2 * i + 1], g = eg[2 * i] + eg[2 * i + 1];
+    int b = eb[2 * i] + eb[2 * i + 1];
+    eu[i] += 33050 * b - 6419 * g;
+    ev[i] += 26149 * r - 13320 * g;
+  }
+}
+
+/* Row r's error against the source, given both chroma planes. */
+static void row_error(const vsuv *j, const uint8_t *U, const uint8_t *V, int r,
+                      uint8_t *uv, int *e) {
+  const venc *E = j->E;
+  const int w = E->w, k = r >> 1;
+  const size_t uvs = E->uvs, stride = (size_t)w + 1;
+  int far = r & 1 ? (r + 1 < E->h ? k + 1 : k) : (k ? k - 1 : 0);
+  ups_row(U + (size_t)k * uvs, U + (size_t)far * uvs, uv, w);
+  ups_row(V + (size_t)k * uvs, V + (size_t)far * uvs, uv + stride, w);
+  rgb_error(j->argb + (size_t)r * w, E->sy + (size_t)r * E->ys, uv, uv + stride,
+            e, e + stride, e + 2 * stride, w);
+}
+
 /* Box chroma blurs under fancy upsampling; one Newton step on RGB error. */
 static void sharp_uv_band(void *ctx, int bi) {
   const vsuv *j = (const vsuv *)ctx;
   const venc *E = j->E;
   const int w = E->w, h = E->h, cw = (w + 1) >> 1, ch = (h + 1) >> 1;
-  const size_t uvs = E->uvs;
+  const size_t uvs = E->uvs, stride = (size_t)w + 1;
   int k0 = bi * j->band, k1 = k0 + j->band < ch ? k0 + j->band : ch;
-  uint8_t *rgb = (uint8_t *)malloc((size_t)w * 3);
-  int *eu = (int *)malloc(sizeof(int) * 2 * (size_t)cw), *ev = eu + cw;
-  for (int k = k0; k < k1 && rgb && eu; k++) {
+  uint8_t *uv = (uint8_t *)malloc(2 * stride);
+  /* calloc: the spare column stays zero for odd widths */
+  int *e = (int *)calloc(3 * stride + 2 * (size_t)cw, sizeof(int));
+  for (int k = k0; k < k1 && uv && e; k++) {
+    int *eu = e + 3 * stride, *ev = eu + cw;
     memset(eu, 0, sizeof(int) * 2 * (size_t)cw);
-    const uint8_t *su = j->u0 + (size_t)k * uvs, *sv = j->v0 + (size_t)k * uvs;
     for (int r = 2 * k; r <= 2 * k + 1 && r < h; r++) {
-      int far = r & 1 ? (r + 1 < h ? k + 1 : k) : (k ? k - 1 : 0);
-      ups_pair(E->sy + (size_t)r * E->ys, NULL, su, sv,
-               j->u0 + (size_t)far * uvs, j->v0 + (size_t)far * uvs, rgb, NULL,
-               w, 3);
-      const uint32_t *src = j->argb + (size_t)r * w;
-      for (int x = 0; x < w; x++) {
-        uint32_t c = src[x];
-        const uint8_t *q = rgb + (size_t)x * 3;
-        int dr = (int)((c >> 16) & 255) - q[0];
-        int dg = (int)((c >> 8) & 255) - q[1], db = (int)(c & 255) - q[2];
-        eu[x >> 1] += 33050 * db - 6419 * dg;
-        ev[x >> 1] += 26149 * dr - 13320 * dg;
-      }
+      row_error(j, j->u0, j->v0, r, uv, e);
+      uv_error(e, e + stride, e + 2 * stride, eu, ev, cw);
     }
+    const uint8_t *su = j->u0 + (size_t)k * uvs, *sv = j->v0 + (size_t)k * uvs;
     uint8_t *du = E->su + (size_t)k * uvs, *dv = E->sv + (size_t)k * uvs;
     /* Newton step: squared RGB gain of U or V times the 9/16 tap */
     for (int i = 0; i < cw; i++) {
@@ -6044,36 +6290,28 @@ static void sharp_uv_band(void *ctx, int bi) {
       dv[i] = clamp8i(sv[i] + ev[i] / 4 / 29600);
     }
   }
-  free(rgb);
-  free(eu);
+  free(uv);
+  free(e);
 }
 
 static void sharp_y_band(void *ctx, int bi) {
   const vsuv *j = (const vsuv *)ctx;
   const venc *E = j->E;
   const int w = E->w, h = E->h, ch = (h + 1) >> 1;
-  const size_t uvs = E->uvs;
+  const size_t stride = (size_t)w + 1;
   int k0 = bi * j->band, k1 = k0 + j->band < ch ? k0 + j->band : ch;
-  uint8_t *rgb = (uint8_t *)malloc((size_t)w * 3);
-  for (int k = k0; k < k1 && rgb; k++) {
-    for (int r = 2 * k; r <= 2 * k + 1 && r < h; r++) {
-      int far = r & 1 ? (r + 1 < h ? k + 1 : k) : (k ? k - 1 : 0);
-      ups_pair(E->sy + (size_t)r * E->ys, NULL, E->su + (size_t)k * uvs,
-               E->sv + (size_t)k * uvs, E->su + (size_t)far * uvs,
-               E->sv + (size_t)far * uvs, rgb, NULL, w, 3);
-      const uint32_t *src = j->argb + (size_t)r * w;
-      uint8_t *yy = E->sy + (size_t)r * E->ys;
-      for (int x = 0; x < w; x++) {
-        uint32_t c = src[x];
-        const uint8_t *q = rgb + (size_t)x * 3;
-        int e = (int)((c >> 16) & 255) - q[0] + (int)((c >> 8) & 255) - q[1] +
-                (int)(c & 255) - q[2];
-        /* gain 1.164 per channel; tuned a little below the Newton step */
-        yy[x] = clamp8i(yy[x] + e * 19077 / 57000);
-      }
-    }
+  uint8_t *uv = (uint8_t *)malloc(2 * stride);
+  int *e = (int *)malloc(sizeof(int) * 3 * stride);
+  for (int r = 2 * k0; r < 2 * k1 && r < h && uv && e; r++) {
+    row_error(j, E->su, E->sv, r, uv, e);
+    uint8_t *yy = E->sy + (size_t)r * E->ys;
+    const int *eg = e + stride, *eb = eg + stride;
+    /* gain 1.164 per channel; tuned a little below the Newton step */
+    for (int x = 0; x < w; x++)
+      yy[x] = clamp8i(yy[x] + (e[x] + eg[x] + eb[x]) * 19077 / 57000);
   }
-  free(rgb);
+  free(uv);
+  free(e);
 }
 
 static void venc_sharp_yuv(venc *E, const uint32_t *argb) {
@@ -6087,6 +6325,42 @@ static void venc_sharp_yuv(venc *E, const uint32_t *argb) {
   pd_parallel_for((ch + j.band - 1) / j.band, E->threads, sharp_uv_band, &j);
   pd_parallel_for((ch + j.band - 1) / j.band, E->threads, sharp_y_band, &j);
   free(u0);
+}
+
+PD_LOOPS static void luma_row(const uint32_t *restrict src,
+                              uint8_t *restrict o, int w, int full) {
+  for (int x = 0; x < w; x++) {
+    int r = (src[x] >> 16) & 255, g = (src[x] >> 8) & 255, b = src[x] & 255;
+    /* within 16..235, so nothing to clamp */
+    o[x] = (uint8_t)((16839 * r + 33059 * g + 6420 * b + (16 << 16) + 32768) >> 16);
+  }
+  memset(o + w, o[w - 1], (size_t)(full - w));
+}
+
+PD_LOOPS static void chroma_row(const uint32_t *restrict a,
+                                const uint32_t *restrict c,
+                                uint8_t *restrict u, uint8_t *restrict v, int w,
+                                int full) {
+#define CHROMA(i, p, q)                                                       \
+  do {                                                                        \
+    uint32_t rb = (a[p] & 0xff00ff) + (a[q] & 0xff00ff) + (c[p] & 0xff00ff) + \
+                  (c[q] & 0xff00ff);                                          \
+    uint32_t gs = ((a[p] >> 8) & 255) + ((a[q] >> 8) & 255) +                 \
+                  ((c[p] >> 8) & 255) + ((c[q] >> 8) & 255);                  \
+    int r = (int)(rb >> 16), g = (int)gs, b = (int)(rb & 0xffff);             \
+    u[i] = (uint8_t)((-9719 * r - 19081 * g + 28800 * b + (128 << 18) +       \
+                      (1 << 17)) >> 18);                                      \
+    v[i] = (uint8_t)((28800 * r - 24116 * g - 4684 * b + (128 << 18) +        \
+                      (1 << 17)) >> 18);                                      \
+  } while (0)
+  int half = w / 2, last = w - 1;
+  for (int x = 0; x < half; x++) CHROMA(x, 2 * x, 2 * x + 1);
+  if (half < full) CHROMA(half, last, last);
+#undef CHROMA
+  for (int x = half + 1; x < full; x++) {
+    u[x] = u[half];
+    v[x] = v[half];
+  }
 }
 
 /* Encodes ARGB pixels as a VP8 key frame. */
@@ -6127,33 +6401,16 @@ static int vp8_encode(const uint32_t *argb, uint32_t w, uint32_t h,
       !E.it || !E.prog || !st)
     goto done;
   /* RGB -> YUV 4:2:0 (BT.601), edges replicated to whole macroblocks */
-  for (int y = 0; y < E.mbh * 16; y++) {
-    int sy = y < E.h ? y : E.h - 1;
-    for (int x = 0; x < E.mbw * 16; x++) {
-      int sx = x < E.w ? x : E.w - 1;
-      uint32_t c = argb[(size_t)sy * w + sx];
-      int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
-      E.sy[(size_t)y * E.ys + x] =
-          clamp8i((16839 * r + 33059 * g + 6420 * b + (16 << 16) + 32768) >> 16);
-    }
+  for (int y = 0; y < E.mbh * 16; y++)
+    luma_row(argb + (size_t)(y < E.h ? y : E.h - 1) * w,
+             E.sy + (size_t)y * E.ys, E.w, E.mbw * 16);
+  for (int y = 0; y < E.mbh * 8; y++) {
+    int y0 = 2 * y < E.h ? 2 * y : E.h - 1;
+    int y1 = 2 * y + 1 < E.h ? 2 * y + 1 : E.h - 1;
+    chroma_row(argb + (size_t)y0 * w, argb + (size_t)y1 * w,
+               E.su + (size_t)y * E.uvs, E.sv + (size_t)y * E.uvs, E.w,
+               E.mbw * 8);
   }
-  for (int y = 0; y < E.mbh * 8; y++)
-    for (int x = 0; x < E.mbw * 8; x++) {
-      int r = 0, g = 0, b = 0;
-      for (int k = 0; k < 4; k++) {
-        int py = 2 * y + (k >> 1), px = 2 * x + (k & 1);
-        py = py < E.h ? py : E.h - 1;
-        px = px < E.w ? px : E.w - 1;
-        uint32_t c = argb[(size_t)py * w + px];
-        r += (c >> 16) & 255;
-        g += (c >> 8) & 255;
-        b += c & 255;
-      }
-      E.su[(size_t)y * E.uvs + x] =
-          clamp8i((-9719 * r - 19081 * g + 28800 * b + (128 << 18) + (1 << 17)) >> 18);
-      E.sv[(size_t)y * E.uvs + x] =
-          clamp8i((28800 * r - 24116 * g - 4684 * b + (128 << 18) + (1 << 17)) >> 18);
-    }
   venc_sharp_yuv(&E, argb);
   venc_segments(&E, quality);
   memcpy(E.prob, default_coeff_probs, sizeof(E.prob));
