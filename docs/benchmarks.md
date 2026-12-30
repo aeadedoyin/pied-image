@@ -15,7 +15,7 @@ dedicated tool for each format. Sizes are totals over a small corpus.
 | JPEG XL decode, 27 MP lossy | 72 ms | can't | | djxl 46 ms |
 | JPEG XL decode, 27 MP lossless | 146 ms | can't | | djxl 212 ms |
 | Node batch, PNG to JPEG q80 | 707 files/s | 681 files/s (libjpeg-turbo), 190 files/s (mozjpeg) | | |
-| Node batch, PNG to WebP q80 | 191 files/s | 156 files/s | | |
+| Node batch, PNG to WebP q80 (see below) | 173 files/s | 207 files/s | | |
 | Node batch, PNG optimize (e5) | 17 files/s | 8 files/s, 18% bigger output | | |
 
 At equal file size, pied's lossy JPEG (progressive with trellis quantization)
@@ -29,6 +29,23 @@ and takes 3.6 s against 5.6 s. Effort 5 is quicker on graphics and about 2.5%
 bigger than oxipng. On 256-color images effort 9 picks the palette order per
 image and edges past oxipng `-o max` (wizard.png, stripped: 71,825 vs 72,090
 bytes).
+
+The WebP batch was measured again after the encoder rewrite, against sharp
+0.35.5, on 200 PNGs made from 50 website photos at 320, 640, 960 and 1280 px
+wide. The photos differ from the ones behind the JPEG and PNG batch rows, so
+compare it only with itself. Figures are the best of several runs; CPU time
+includes decoding the PNG.
+
+| PNG to WebP q80 | pied | pied before | sharp |
+|---|---|---|---|
+| One thread per image, `UV_THREADPOOL_SIZE=14` | 173 files/s | 89 files/s | 207 files/s |
+| Default settings | 103 files/s | | 75 files/s |
+| CPU per file, one thread each | 72 ms | 135 ms | 62 ms |
+| Total size | 17.16 MB | 17.16 MB | 17.22 MB |
+
+For big batches, pass `threads: 1` and raise `UV_THREADPOOL_SIZE` to the core
+count. By default each image is split over every core, which suits single images
+but costs more CPU in total.
 
 AVIF was measured on five Kodak photos and four 1500 to 1600 px wallpapers. The
 size difference is the average over quality 35 to 90 at equal RGB PSNR, against
