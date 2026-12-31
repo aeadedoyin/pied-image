@@ -1,31 +1,35 @@
-# CLI
+# Command line
 
 ```sh
-pied info a.heic b.png
-pied optimize *.png *.jpg -o out/          # lossless, all cores
-pied optimize photo.jpg --in-place --strip
-pied convert in.heic out.webp -q 85
-pied convert *.png --to pied -o packed/
-pied bench photo.png
+pied info a.heic b.png                     # show details about each file
+pied optimize *.png *.jpg -o out/          # shrink files, no quality loss
+pied optimize photo.jpg --in-place --strip # replace the file, drop metadata
+pied convert in.heic out.webp -q 85        # convert one file
+pied convert *.png --to pied -o packed/    # convert many files
+pied bench photo.png                       # compare formats on your own file
 ```
+
+`optimize` needs either `-o DIR` or `--in-place`.
 
 | Option | Meaning |
 |---|---|
-| `-e N` | effort 0..9 (default 6) |
-| `-q N` | quality 1..100 for lossy output (default 90) |
-| `-j N` | worker threads (default: all cores) |
-| `-o DIR` | output directory |
-| `--to FMT` | output format for batch convert |
-| `--lossless` | lossless WebP or AVIF |
-| `--baseline` | baseline JPEG instead of the default progressive |
-| `--subsample 420\|422\|444` | JPEG or AVIF chroma subsampling |
-| `--strip` | drop metadata |
-| `--in-place` | overwrite inputs (written through a temp file) |
+| `-e N` | effort, 0 (fast) to 9 (smallest file); default 6 |
+| `-q N` | quality for lossy output, 1 to 100; default 90 |
+| `-j N` | number of threads; default is all cores |
+| `-o DIR` | folder to write to (a folder, not a file name) |
+| `--to FMT` | output format when converting many files |
+| `--lossless` | write lossless WebP or AVIF |
+| `--baseline` | write baseline JPEG instead of progressive |
+| `--subsample 420\|422\|444` | how much color detail JPEG or AVIF keeps: 444 is all of it, 420 the least |
+| `--strip` | remove metadata |
+| `--in-place` | replace the input files (written to a temp file first) |
 
-## Behavior
+## Good to know
 
-- `--strip` keeps the PNG color chunks (sRGB, gAMA, cHRM, iCCP), because
-  dropping them changes how the image looks.
-- `optimize` never returns a larger file than the input unless `--strip` is set.
-- `convert` between GIF, WebP and APNG keeps every frame; other output
-  formats get the first frame. `info` lists the frame count of animations.
+- `optimize` never gives you a bigger file, unless you use `--strip`.
+- `optimize` re-encodes lossy WebP files, so they lose a little quality. See
+  [Supported formats](formats.md#optimizing).
+- `--strip` keeps the PNG data that describes color (sRGB, gAMA, cHRM and iCCP),
+  because removing it changes how the image looks.
+- Converting between GIF, WebP and animated PNG keeps every frame. Other formats
+  get only the first frame. `info` shows how many frames a file has.

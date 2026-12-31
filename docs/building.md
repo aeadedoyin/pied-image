@@ -1,18 +1,39 @@
-# Building
+# Building and installing
+
+You need `make` and a C compiler (gcc or clang), on macOS or Linux.
 
 ```sh
-make            # build/pied (CLI), build/pied.node (addon), build/libpied.a
-make test       # JS tests under Node and Bun
-make test-rust  # the Rust crate
-make NATIVE=1   # -march=native, for local benchmarking only
+make            # builds everything into build/
+make test       # runs the JS tests on Node and Bun
+make test-rust  # tests the Rust crate
+make NATIVE=1   # tuned for your own CPU; use for local benchmarks only
 ```
 
-Works with gcc or clang on macOS and Linux. The addon declares the Node-API
-functions itself, so it needs no node headers and no node-gyp. To use it from
-another project, run `npm install /path/to/pied-image`; the install step runs `make`.
+`make` creates:
 
-`npm run prebuild` fills `prebuilds/` with addons for macOS and Linux (glibc and
-musl), on ARM and x86. The Linux ones build in Docker. A package packed after
-that installs without a compiler, which is what slim images and Bun need: Bun
-skips install scripts unless the package is in `trustedDependencies`.
+- `build/pied`, the command line tool
+- `build/pied.node`, the addon for Node and Bun
+- `build/libpied.a`, the C library
 
+## Using it in a Node or Bun project
+
+```sh
+npm install /path/to/pied-image
+```
+
+This runs `make` for you. You don't need node-gyp or the Node headers, because
+the addon declares the Node functions it uses itself.
+
+## Installing without a compiler
+
+Small Docker images often have no compiler, and Bun skips install scripts unless
+the package is listed in `trustedDependencies`. For both cases, build the addons
+ahead of time:
+
+```sh
+npm run prebuild
+```
+
+This fills `prebuilds/` with addons for macOS and Linux (glibc and musl), on ARM
+and x86. The Linux ones are built in Docker, so Docker must be available. If you
+pack the package after this step, it installs without compiling anything.

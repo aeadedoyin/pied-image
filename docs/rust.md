@@ -1,17 +1,20 @@
 # Rust
 
-The crate has no dependencies. Its build script compiles the C sources with
-the system C compiler (`CC` and `CFLAGS` are honored).
+Add the crate to `Cargo.toml`. It has no dependencies, but you need a C compiler
+because its build script compiles the C code. Set `CC` and `CFLAGS` to change
+the compiler or its flags.
 
 ```toml
 [dependencies]
 pied-image = { git = "https://github.com/aeadedoyin/pied-image" }
 ```
 
+## Resize and watermark
+
 ```rust
 use pied::{Fit, Format, Gravity, Options, Overlay, Render, Text};
 
-let info = pied::probe(&bytes)?;                 // header only
+let info = pied::probe(&bytes)?;                 // reads the header only
 let thumb = Render::new()
     .size(1600, 1600)
     .fit(Fit::Inside)
@@ -25,14 +28,19 @@ let marked = Render::new()
     .encode(&bytes, Format::Jpeg, &Options::new().quality(88))?;
 ```
 
-`thumb.data` can be used as a `&[u8]`. `thumb.width` and `thumb.height` are the final size.
+`thumb.data` is the finished file and can be used as a `&[u8]`. `thumb.width`
+and `thumb.height` are its final size.
 
-- `Render` fixes orientation, converts to sRGB and rejects truncated JPEGs
-  unless told otherwise. It can be reused and shared between threads.
+- By default, `Render` turns the image upright, converts it to sRGB and rejects
+  JPEGs that are cut off. You can reuse one `Render` and share it between
+  threads.
 - `Overlay::stamp` scales, rotates and repeats a mark, for tiled watermarks.
-- `decode`, `convert` and `optimize` work on files as stored.
+- `decode`, `convert` and `optimize` skip those steps and use the image as it is
+  stored in the file.
 
-Calls block. In async code, wrap them:
+## Async code and servers
+
+Every call blocks until it is done. In async code, move it to a blocking thread:
 
 ```rust
 let out = tokio::task::spawn_blocking(move || {
@@ -41,5 +49,6 @@ let out = tokio::task::spawn_blocking(move || {
 .await??;
 ```
 
-Each call uses every core by default. Call `pied::set_concurrency(4)` once at
-startup when many requests run at the same time.
+Each call uses every core by default. If your server handles many requests at
+once, call `pied::set_concurrency(4)` at startup so they don't compete for
+cores.
